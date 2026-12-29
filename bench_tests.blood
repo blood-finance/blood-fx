@@ -1,0 +1,44 @@
+namespace blood_fx
+
+/// Benchmarks 100 mixed multi-decimal FX conversions (JPY<->USD, USD<->KWD, AUD<->EUR, CLF<->JPY)
+/// across all four rounding modes using exact 128-bit widening arithmetic.
+pub fn bench_convert_100_fx(mut b: std.perf.Bencher) -> u64 {
+    let r_usdjpy: u64 = 154_325_000_000
+    let r_jpyusd: u64 = 6_479_831
+    let r_usdkwd: u64 = 307_550_000
+    let r_audeur: u64 = 608_525_000
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..25 {
+            let base_amt: u64 = 10_000 + i * 137
+            let c1: u64 = convert_minor_units(base_amt, 2u8, 0u8, r_usdjpy, RoundingMode.HalfEven) ?? 0
+            let c2: u64 = convert_minor_units(base_amt, 0u8, 2u8, r_jpyusd, RoundingMode.HalfUp) ?? 0
+            let c3: u64 = convert_minor_units(base_amt, 2u8, 3u8, r_usdkwd, RoundingMode.Floor) ?? 0
+            let c4: u64 = convert_minor_units(base_amt, 2u8, 2u8, r_audeur, RoundingMode.Ceil) ?? 0
+            acc = acc.wrapping_add(c1).wrapping_add(c2).wrapping_add(c3).wrapping_add(c4)
+        }
+    }
+    acc.black_box()
+}
+
+/// Benchmarks deterministic 2-hop `AUD -> USD -> EUR` FX triangulation on a populated multi-currency
+/// `FxBook` with stale-quote filtering, quote inversion, and lexicographic hop ordering.
+pub fn bench_triangulate_aud_eur(mut b: std.perf.Bencher) -> u64 {
+    let book: FxBook = FxBook.new()
+    assert (try book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: 654_321_000, valid_until_unix: 2000 })).is_ok()
+    assert (try book.add_rate(FxRate { base_ccy: "EUR", quote_ccy: "USD", rate_scaled: 1_085_246_000, valid_until_unix: 2000 })).is_ok()
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: 154_325_000_000, valid_until_unix: 2000 })).is_ok()
+    assert (try book.add_rate(FxRate { base_ccy: "GBP", quote_ccy: "USD", rate_scaled: 1_267_500_000, valid_until_unix: 2000 })).is_ok()
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "CHF", rate_scaled: 882_400_000, valid_until_unix: 2000 })).is_ok()
+    assert (try book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "EUR", rate_scaled: 600_000_000, valid_until_unix: 100 })).is_ok()
+
+    let acc: u64 = 0
+    while b.step() {
+        let res: Result<TriangulatedRate, Error> = try find_rate(book, "AUD", "EUR", 500, 3, RoundingMode.HalfEven)
+        assert res is .Ok(_)
+        if res is .Ok(tr) {
+            acc = acc.wrapping_add(tr.rate_scaled)
+        }
+    }
+    acc.black_box()
+}

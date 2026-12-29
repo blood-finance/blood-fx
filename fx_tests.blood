@@ -1,0 +1,661 @@
+namespace blood_fx
+
+// =============================================================================
+// 1. Exact 128-Bit Widening Arithmetic & Rounding Tests
+// =============================================================================
+
+test "mul_u64_wide and div_rem_u128_by_u64 exact boundaries and high-bit divisors" {
+    // Zero and small exact values
+    let z: Wide128 = mul_u64_wide(0, 123_456_789)
+    assert z == Wide128 { hi: 0, lo: 0 }
+    assert div_rem_u128_by_u64(z, 1)? == (0, 0)
+
+    // Exact division by zero rejection
+    assert (try div_rem_u128_by_u64(Wide128 { hi: 0, lo: 10 }, 0)) == .Err(Error.DivisionByZero)
+
+    // Quotient overflow rejection when hi >= divisor
+    assert (try div_rem_u128_by_u64(Wide128 { hi: 10, lo: 0 }, 10)) == .Err(Error.Overflow)
+    assert (try div_rem_u128_by_u64(Wide128 { hi: 11, lo: 0 }, 10)) == .Err(Error.Overflow)
+
+    // Maximal u64 quotient: ((d - 1) * 2^64 + (2^64 - 1)) / d == (2^64 - 1, d - 1)
+    let d1: u64 = 1_000_000_000
+    let (q1, r1) = div_rem_u128_by_u64(Wide128 { hi: d1 - 1, lo: std.u64.MAX }, d1)?
+    assert q1 == std.u64.MAX
+    assert r1 == d1 - 1
+
+    // Rounding up from u64::MAX must fail with Error.Overflow
+    assert (try div_round_u128_by_u64(Wide128 { hi: d1 - 1, lo: std.u64.MAX }, d1, RoundingMode.Ceil)) == .Err(Error.Overflow)
+    assert (try div_round_u128_by_u64(Wide128 { hi: d1 - 1, lo: std.u64.MAX }, d1, RoundingMode.HalfUp)) == .Err(Error.Overflow)
+    assert (try div_round_u128_by_u64(Wide128 { hi: d1 - 1, lo: std.u64.MAX }, d1, RoundingMode.HalfEven)) == .Err(Error.Overflow)
+    assert div_round_u128_by_u64(Wide128 { hi: d1 - 1, lo: std.u64.MAX }, d1, RoundingMode.Floor)? == std.u64.MAX
+
+    // High-bit divisor (>= 2^63) exercising 65-bit shift carry in long division
+    let big_d: u64 = 0x8000_0000_0000_0001u64
+    let prod: Wide128 = mul_u64_wide(big_d, 0xFFFF_FFFF_FFFF_FFFEu64)
+    let (qb, rb) = div_rem_u128_by_u64(prod, big_d)?
+    assert qb == 0xFFFF_FFFF_FFFF_FFFEu64
+    assert rb == 0
+
+    // Maximum possible divisor u64::MAX with non-zero remainder
+    let prod_max: Wide128 = mul_u64_wide(std.u64.MAX, std.u64.MAX - 1)
+    let (qm, rm) = div_rem_u128_by_u64(prod_max, std.u64.MAX)?
+    assert qm == std.u64.MAX - 1
+    assert rm == 0
+
+    // High-bit divisor with remainder >= 2^63 (tests overflow-free HalfUp & HalfEven comparison)
+    let d_even_big: u64 = 0xC000_0000_0000_0000u64
+    let half_big: u64 = 0x6000_0000_0000_0000u64
+    // Exact half with even quotient (0.5 -> Floor=0, Ceil=1, HalfUp=1, HalfEven=0)
+    assert div_round_u128_by_u64(Wide128 { hi: 0, lo: half_big }, d_even_big, RoundingMode.Floor)? == 0
+    assert div_round_u128_by_u64(Wide128 { hi: 0, lo: half_big }, d_even_big, RoundingMode.Ceil)? == 1
+    assert div_round_u128_by_u64(Wide128 { hi: 0, lo: half_big }, d_even_big, RoundingMode.HalfUp)? == 1
+    assert div_round_u128_by_u64(Wide128 { hi: 0, lo: half_big }, d_even_big, RoundingMode.HalfEven)? == 0
+    // Exact half with odd quotient (1.5 -> Floor=1, Ceil=2, HalfUp=2, HalfEven=2)
+    let one_and_half: Wide128 = Wide128 { hi: 1, lo: 0x2000_0000_0000_0000u64 }
+    assert div_round_u128_by_u64(one_and_half, d_even_big, RoundingMode.Floor)? == 1
+    assert div_round_u128_by_u64(one_and_half, d_even_big, RoundingMode.Ceil)? == 2
+    assert div_round_u128_by_u64(one_and_half, d_even_big, RoundingMode.HalfUp)? == 2
+    assert div_round_u128_by_u64(one_and_half, d_even_big, RoundingMode.HalfEven)? == 2
+}
+
+// =============================================================================
+// 2. Rounding Modes & Multi-Decimal Minor-Unit Conversions (Python Decimal Verified)
+// =============================================================================
+
+test "all 4 rounding modes on exact half ties (even & odd quotients) and near-ties" {
+    // 100 JPY (0 dec) -> USD (2 dec) at 0.00665 => 66.5 cents (even quotient 66)
+    let r_even_tie: u64 = parse_scaled_rate("0.00665")?
+    assert convert_minor_units(100, 0u8, 2u8, r_even_tie, RoundingMode.Floor)? == 66
+    assert convert_minor_units(100, 0u8, 2u8, r_even_tie, RoundingMode.Ceil)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_even_tie, RoundingMode.HalfUp)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_even_tie, RoundingMode.HalfEven)? == 66
+
+    // 100 JPY -> USD at 0.00675 => 67.5 cents (odd quotient 67)
+    let r_odd_tie: u64 = parse_scaled_rate("0.00675")?
+    assert convert_minor_units(100, 0u8, 2u8, r_odd_tie, RoundingMode.Floor)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_odd_tie, RoundingMode.Ceil)? == 68
+    assert convert_minor_units(100, 0u8, 2u8, r_odd_tie, RoundingMode.HalfUp)? == 68
+    assert convert_minor_units(100, 0u8, 2u8, r_odd_tie, RoundingMode.HalfEven)? == 68
+
+    // Strictly below half: 67.49999 cents
+    let r_below: u64 = parse_scaled_rate("0.006749999")?
+    assert convert_minor_units(100, 0u8, 2u8, r_below, RoundingMode.Floor)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_below, RoundingMode.Ceil)? == 68
+    assert convert_minor_units(100, 0u8, 2u8, r_below, RoundingMode.HalfUp)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_below, RoundingMode.HalfEven)? == 67
+
+    // Strictly above half: 67.50001 cents
+    let r_above: u64 = parse_scaled_rate("0.006750001")?
+    assert convert_minor_units(100, 0u8, 2u8, r_above, RoundingMode.Floor)? == 67
+    assert convert_minor_units(100, 0u8, 2u8, r_above, RoundingMode.Ceil)? == 68
+    assert convert_minor_units(100, 0u8, 2u8, r_above, RoundingMode.HalfUp)? == 68
+    assert convert_minor_units(100, 0u8, 2u8, r_above, RoundingMode.HalfEven)? == 68
+
+    // Zero minor amount always yields 0 (including Ceil)
+    assert convert_minor_units(0, 2u8, 2u8, r_even_tie, RoundingMode.Ceil)? == 0
+}
+
+test "minor-unit conversions across 0/2/3/4 decimals match Python Decimal reference" {
+    let jpy: CurrencySpec = CurrencySpec.new("JPY", 0u8)?
+    let usd: CurrencySpec = CurrencySpec.new("USD", 2u8)?
+    let kwd: CurrencySpec = CurrencySpec.new("KWD", 3u8)?
+    let clf: CurrencySpec = CurrencySpec.new("CLF", 4u8)?
+    let aud: CurrencySpec = CurrencySpec.new("AUD", 2u8)?
+    let eur: CurrencySpec = CurrencySpec.new("EUR", 2u8)?
+    assert jpy.minor_decimals == 0u8
+    assert clf.minor_decimals == 4u8
+
+    // USD (2) -> JPY (0): $123.45 @ 154.325
+    let r_usdjpy: u64 = parse_scaled_rate("154.325")?
+    assert convert_minor_units(12_345, usd.minor_decimals, jpy.minor_decimals, r_usdjpy, RoundingMode.Floor)? == 19_051
+    assert convert_minor_units(12_345, usd.minor_decimals, jpy.minor_decimals, r_usdjpy, RoundingMode.Ceil)? == 19_052
+    assert convert_minor_units(12_345, usd.minor_decimals, jpy.minor_decimals, r_usdjpy, RoundingMode.HalfUp)? == 19_051
+    assert convert_minor_units(12_345, usd.minor_decimals, jpy.minor_decimals, r_usdjpy, RoundingMode.HalfEven)? == 19_051
+
+    // JPY (0) -> USD (2): 15433 JPY @ 0.006479831
+    let r_jpyusd: u64 = parse_scaled_rate("0.006479831")?
+    assert convert_minor_units(15_433, jpy.minor_decimals, usd.minor_decimals, r_jpyusd, RoundingMode.Floor)? == 10_000
+    assert convert_minor_units(15_433, jpy.minor_decimals, usd.minor_decimals, r_jpyusd, RoundingMode.Ceil)? == 10_001
+    assert convert_minor_units(15_433, jpy.minor_decimals, usd.minor_decimals, r_jpyusd, RoundingMode.HalfUp)? == 10_000
+    assert convert_minor_units(15_433, jpy.minor_decimals, usd.minor_decimals, r_jpyusd, RoundingMode.HalfEven)? == 10_000
+
+    // USD (2) -> KWD (3): $250.75 @ 0.30755
+    let r_usdkwd: u64 = parse_scaled_rate("0.30755")?
+    assert convert_minor_units(25_075, usd.minor_decimals, kwd.minor_decimals, r_usdkwd, RoundingMode.Floor)? == 77_118
+    assert convert_minor_units(25_075, usd.minor_decimals, kwd.minor_decimals, r_usdkwd, RoundingMode.Ceil)? == 77_119
+    assert convert_minor_units(25_075, usd.minor_decimals, kwd.minor_decimals, r_usdkwd, RoundingMode.HalfUp)? == 77_118
+    assert convert_minor_units(25_075, usd.minor_decimals, kwd.minor_decimals, r_usdkwd, RoundingMode.HalfEven)? == 77_118
+
+    // KWD (3) -> USD (2): 77.118 KWD @ 3.251503821
+    let r_kwdusd: u64 = parse_scaled_rate("3.251503821")?
+    assert convert_minor_units(77_118, kwd.minor_decimals, usd.minor_decimals, r_kwdusd, RoundingMode.Floor)? == 25_074
+    assert convert_minor_units(77_118, kwd.minor_decimals, usd.minor_decimals, r_kwdusd, RoundingMode.Ceil)? == 25_075
+    assert convert_minor_units(77_118, kwd.minor_decimals, usd.minor_decimals, r_kwdusd, RoundingMode.HalfUp)? == 25_075
+    assert convert_minor_units(77_118, kwd.minor_decimals, usd.minor_decimals, r_kwdusd, RoundingMode.HalfEven)? == 25_075
+
+    // AUD (2) -> EUR (2): A$1000.00 @ 0.608525 (exact half tie on even quotient 60852)
+    let r_audeur: u64 = parse_scaled_rate("0.608525")?
+    assert convert_minor_units(100_000, aud.minor_decimals, eur.minor_decimals, r_audeur, RoundingMode.Floor)? == 60_852
+    assert convert_minor_units(100_000, aud.minor_decimals, eur.minor_decimals, r_audeur, RoundingMode.Ceil)? == 60_853
+    assert convert_minor_units(100_000, aud.minor_decimals, eur.minor_decimals, r_audeur, RoundingMode.HalfUp)? == 60_853
+    assert convert_minor_units(100_000, aud.minor_decimals, eur.minor_decimals, r_audeur, RoundingMode.HalfEven)? == 60_852
+
+    // CLF (4) -> JPY (0): 12.3456 CLF @ 4123.456789
+    let r_clfjpy: u64 = parse_scaled_rate("4123.456789")?
+    assert convert_minor_units(123_456, clf.minor_decimals, jpy.minor_decimals, r_clfjpy, RoundingMode.Floor)? == 50_906
+    assert convert_minor_units(123_456, clf.minor_decimals, jpy.minor_decimals, r_clfjpy, RoundingMode.Ceil)? == 50_907
+    assert convert_minor_units(123_456, clf.minor_decimals, jpy.minor_decimals, r_clfjpy, RoundingMode.HalfUp)? == 50_907
+    assert convert_minor_units(123_456, clf.minor_decimals, jpy.minor_decimals, r_clfjpy, RoundingMode.HalfEven)? == 50_907
+
+    // JPY (0) -> CLF (4): 50000 JPY @ 0.000242515
+    let r_jpyclf: u64 = parse_scaled_rate("0.000242515")?
+    assert convert_minor_units(50_000, jpy.minor_decimals, clf.minor_decimals, r_jpyclf, RoundingMode.Floor)? == 121_257
+    assert convert_minor_units(50_000, jpy.minor_decimals, clf.minor_decimals, r_jpyclf, RoundingMode.Ceil)? == 121_258
+    assert convert_minor_units(50_000, jpy.minor_decimals, clf.minor_decimals, r_jpyclf, RoundingMode.HalfUp)? == 121_258
+    assert convert_minor_units(50_000, jpy.minor_decimals, clf.minor_decimals, r_jpyclf, RoundingMode.HalfEven)? == 121_258
+
+    // 128-bit intermediate > 2^64 that fits cleanly in u64 output: $10 trillion @ 1.543250001
+    let r_huge: u64 = parse_scaled_rate("1.543250001")?
+    assert convert_minor_units(1_000_000_000_000_000, 2u8, 2u8, r_huge, RoundingMode.HalfEven)? == 1_543_250_001_000_000
+
+    // Validation & overflow rejection
+    assert (try convert_minor_units(100, 5u8, 2u8, RATE_SCALE, RoundingMode.Floor)) == .Err(Error.InvalidCurrency)
+    assert (try convert_minor_units(100, 2u8, 5u8, RATE_SCALE, RoundingMode.Floor)) == .Err(Error.InvalidCurrency)
+    assert (try convert_minor_units(100, 2u8, 2u8, 0, RoundingMode.Floor)) == .Err(Error.InvalidRate)
+    assert (try convert_minor_units(std.u64.MAX, 2u8, 2u8, 2 * RATE_SCALE, RoundingMode.Floor)) == .Err(Error.Overflow)
+}
+
+// =============================================================================
+// 3. Rate Parsing, Formatting & Currency Spec Validation Boundaries
+// =============================================================================
+
+test "parse_scaled_rate and format_scaled_rate boundaries and error classification" {
+    assert parse_scaled_rate("1.543250000")? == 1_543_250_000
+    assert format_scaled_rate(1_543_250_000) == "1.543250000"
+
+    assert parse_scaled_rate("1.5")? == 1_500_000_000
+    assert format_scaled_rate(1_500_000_000) == "1.500000000"
+
+    assert parse_scaled_rate("150")? == 150_000_000_000
+    assert format_scaled_rate(150_000_000_000) == "150.000000000"
+
+    assert parse_scaled_rate("0.000000001")? == 1
+    assert format_scaled_rate(1) == "0.000000001"
+    assert format_scaled_rate(0) == "0.000000000"
+
+    // Exact u64::MAX boundary (18446744073.709551615) and +1 pip overflow
+    assert parse_scaled_rate("18446744073.709551615")? == std.u64.MAX
+    assert format_scaled_rate(std.u64.MAX) == "18446744073.709551615"
+    assert (try parse_scaled_rate("18446744073.709551616")) == .Err(Error.Overflow)
+    assert (try parse_scaled_rate("18446744074")) == .Err(Error.Overflow)
+    assert (try parse_scaled_rate("99999999999999999999")) == .Err(Error.Overflow)
+    assert (try parse_scaled_rate("18446744073709551616")) == .Err(Error.Overflow)
+
+    // Strict syntax & zero rejection (always Error.InvalidRate)
+    assert (try parse_scaled_rate("")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("0")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("0.0")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("0.000000000")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("-1.5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("+1.5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate(" 1.5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1.5 ")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1.")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate(".5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate(".")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1.2.3")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1.1234567890")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1.5a")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1/5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1:5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("1e5")) == .Err(Error.InvalidRate)
+    assert (try parse_scaled_rate("999999999999999999999.abc")) == .Err(Error.InvalidRate)
+}
+
+test "currency code and spec validation boundaries" {
+    validate_currency_code("AAA")?
+    validate_currency_code("ZZZ")?
+    validate_currency_code("ABCDEFGH")?
+    assert CurrencySpec.new("USD", 2u8)?.code == "USD"
+    assert CurrencySpec.new("CLF", 4u8)?.minor_decimals == 4u8
+
+    assert (try validate_currency_code("")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("US")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("ABCDEFGHI")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("usd")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("US@")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("US[")) == .Err(Error.InvalidCurrency)
+    assert (try validate_currency_code("US1")) == .Err(Error.InvalidCurrency)
+    assert (try CurrencySpec.new("USD", 5u8)) == .Err(Error.InvalidCurrency)
+    assert (try CurrencySpec.new("us", 2u8)) == .Err(Error.InvalidCurrency)
+}
+
+// =============================================================================
+// 4. Two-Way Quotes, Spread, Mid, Expiry, Inversion & Composition
+// =============================================================================
+
+test "two-way quote validation, mid_rate, spread_bps, and expiry boundaries" {
+    let q1: TwoWayQuote = TwoWayQuote {
+        base_ccy: "EUR",
+        quote_ccy: "USD",
+        bid_scaled: parse_scaled_rate("1.000000000")?,
+        ask_scaled: parse_scaled_rate("1.001000000")?,
+        valid_until_unix: 1_700_000_100,
+    }
+    validate_two_way_quote(q1, 1_700_000_099)?
+    assert (try validate_two_way_quote(q1, 1_700_000_100)) == .Err(Error.ExpiredQuote)
+    assert (try validate_two_way_quote(q1, 1_700_000_200)) == .Err(Error.ExpiredQuote)
+    assert mid_rate(q1)? == 1_000_500_000
+    assert spread_bps(q1)? == 10
+
+    // Python Decimal verified quotes
+    let q2: TwoWayQuote = TwoWayQuote {
+        base_ccy: "EUR",
+        quote_ccy: "USD",
+        bid_scaled: parse_scaled_rate("1.084500000")?,
+        ask_scaled: parse_scaled_rate("1.085500000")?,
+        valid_until_unix: 500,
+    }
+    assert mid_rate(q2)? == 1_085_000_000
+    assert spread_bps(q2)? == 9
+
+    let q3: TwoWayQuote = TwoWayQuote {
+        base_ccy: "USD",
+        quote_ccy: "JPY",
+        bid_scaled: parse_scaled_rate("150.200000000")?,
+        ask_scaled: parse_scaled_rate("150.350000000")?,
+        valid_until_unix: 500,
+    }
+    assert mid_rate(q3)? == 150_275_000_000
+    assert spread_bps(q3)? == 10
+
+    // Sub-1-bps tight quote rounds to 0 bps, locked quote bid == ask gives 0 bps
+    let q_tight: TwoWayQuote = TwoWayQuote {
+        base_ccy: "AUD",
+        quote_ccy: "USD",
+        bid_scaled: parse_scaled_rate("0.654320000")?,
+        ask_scaled: parse_scaled_rate("0.654321000")?,
+        valid_until_unix: 500,
+    }
+    assert mid_rate(q_tight)? == 654_320_500
+    assert spread_bps(q_tight)? == 0
+
+    let q_locked: TwoWayQuote = TwoWayQuote {
+        base_ccy: "AUD",
+        quote_ccy: "USD",
+        bid_scaled: 654_321_000,
+        ask_scaled: 654_321_000,
+        valid_until_unix: 500,
+    }
+    validate_two_way_quote(q_locked, 499)?
+    assert mid_rate(q_locked)? == 654_321_000
+    assert spread_bps(q_locked)? == 0
+
+    // Overflow-free mid_rate near u64::MAX
+    let q_max: TwoWayQuote = TwoWayQuote {
+        base_ccy: "BTC",
+        quote_ccy: "USD",
+        bid_scaled: std.u64.MAX - 2,
+        ask_scaled: std.u64.MAX,
+        valid_until_unix: 500,
+    }
+    assert mid_rate(q_max)? == std.u64.MAX - 1
+    assert spread_bps(q_max)? == 0
+
+    // Invalid quote rejections
+    let q_zero_bid: TwoWayQuote = TwoWayQuote { base_ccy: "EUR", quote_ccy: "USD", bid_scaled: 0, ask_scaled: 100, valid_until_unix: 500 }
+    assert (try validate_two_way_quote(q_zero_bid, 100)) == .Err(Error.InvalidQuote)
+    assert (try mid_rate(q_zero_bid)) == .Err(Error.InvalidQuote)
+    assert (try spread_bps(q_zero_bid)) == .Err(Error.InvalidQuote)
+
+    let q_crossed: TwoWayQuote = TwoWayQuote { base_ccy: "EUR", quote_ccy: "USD", bid_scaled: 200, ask_scaled: 199, valid_until_unix: 500 }
+    assert (try validate_two_way_quote(q_crossed, 100)) == .Err(Error.InvalidQuote)
+    assert (try mid_rate(q_crossed)) == .Err(Error.InvalidQuote)
+
+    let q_same_ccy: TwoWayQuote = TwoWayQuote { base_ccy: "USD", quote_ccy: "USD", bid_scaled: RATE_SCALE, ask_scaled: RATE_SCALE, valid_until_unix: 500 }
+    assert (try validate_two_way_quote(q_same_ccy, 100)) == .Err(Error.InvalidQuote)
+    assert (try mid_rate(q_same_ccy)) == .Err(Error.InvalidQuote)
+
+    let q_bad_base: TwoWayQuote = TwoWayQuote { base_ccy: "us", quote_ccy: "EUR", bid_scaled: RATE_SCALE, ask_scaled: RATE_SCALE, valid_until_unix: 500 }
+    assert (try validate_two_way_quote(q_bad_base, 100)) == .Err(Error.InvalidCurrency)
+    assert (try mid_rate(q_bad_base)) == .Err(Error.InvalidCurrency)
+
+    let q_bad_quote: TwoWayQuote = TwoWayQuote { base_ccy: "USD", quote_ccy: "eu", bid_scaled: RATE_SCALE, ask_scaled: RATE_SCALE, valid_until_unix: 500 }
+    assert (try validate_two_way_quote(q_bad_quote, 100)) == .Err(Error.InvalidCurrency)
+    assert (try mid_rate(q_bad_quote)) == .Err(Error.InvalidCurrency)
+
+    // Single-sided validate_fx_rate checks
+    let r_ok: FxRate = FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: 654_321_000, valid_until_unix: 500 }
+    validate_fx_rate(r_ok, 499)?
+    assert (try validate_fx_rate(r_ok, 500)) == .Err(Error.ExpiredQuote)
+    assert (try validate_fx_rate(FxRate { base_ccy: "AUD", quote_ccy: "AUD", rate_scaled: RATE_SCALE, valid_until_unix: 500 }, 100)) == .Err(Error.InvalidQuote)
+    assert (try validate_fx_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: 0, valid_until_unix: 500 }, 100)) == .Err(Error.InvalidRate)
+    assert (try validate_fx_rate(FxRate { base_ccy: "au", quote_ccy: "USD", rate_scaled: RATE_SCALE, valid_until_unix: 500 }, 100)) == .Err(Error.InvalidCurrency)
+    assert (try validate_fx_rate(FxRate { base_ccy: "AUD", quote_ccy: "us", rate_scaled: RATE_SCALE, valid_until_unix: 500 }, 100)) == .Err(Error.InvalidCurrency)
+}
+
+test "invert_rate and compose_rates match Python Decimal reference and reject edge errors" {
+    assert (try invert_rate(0, RoundingMode.HalfEven)) == .Err(Error.InvalidRate)
+    assert invert_rate(RATE_SCALE, RoundingMode.HalfEven)? == RATE_SCALE
+    assert invert_rate(1, RoundingMode.Floor)? == 1_000_000_000_000_000_000
+
+    // inv(150.0)
+    let r150: u64 = parse_scaled_rate("150.0")?
+    assert invert_rate(r150, RoundingMode.Floor)? == 6_666_666
+    assert invert_rate(r150, RoundingMode.Ceil)? == 6_666_667
+    assert invert_rate(r150, RoundingMode.HalfUp)? == 6_666_667
+    assert invert_rate(r150, RoundingMode.HalfEven)? == 6_666_667
+
+    // inv(1.543250000)
+    let r154: u64 = parse_scaled_rate("1.543250000")?
+    assert invert_rate(r154, RoundingMode.Floor)? == 647_983_152
+    assert invert_rate(r154, RoundingMode.Ceil)? == 647_983_153
+    assert invert_rate(r154, RoundingMode.HalfUp)? == 647_983_152
+    assert invert_rate(r154, RoundingMode.HalfEven)? == 647_983_152
+
+    // inv(0.654321000)
+    let r065: u64 = parse_scaled_rate("0.654321000")?
+    assert invert_rate(r065, RoundingMode.Floor)? == 1_528_301_857
+    assert invert_rate(r065, RoundingMode.Ceil)? == 1_528_301_858
+    assert invert_rate(r065, RoundingMode.HalfUp)? == 1_528_301_858
+    assert invert_rate(r065, RoundingMode.HalfEven)? == 1_528_301_858
+
+    // Inverse underflow to 0 rejected as InvalidRate under Floor/HalfEven, valid 1 under Ceil/HalfUp
+    let huge_rate: u64 = 2_000_000_000_000_000_000
+    assert (try invert_rate(huge_rate, RoundingMode.Floor)) == .Err(Error.InvalidRate)
+    assert (try invert_rate(huge_rate, RoundingMode.HalfEven)) == .Err(Error.InvalidRate)
+    assert invert_rate(huge_rate, RoundingMode.Ceil)? == 1
+    assert invert_rate(huge_rate, RoundingMode.HalfUp)? == 1
+
+    // compose_rates checks
+    let r_usdeur: u64 = parse_scaled_rate("0.921450000")?
+    assert compose_rates(r065, r_usdeur, RoundingMode.Floor)? == 602_924_085
+    assert compose_rates(r065, r_usdeur, RoundingMode.Ceil)? == 602_924_086
+    assert compose_rates(r065, r_usdeur, RoundingMode.HalfUp)? == 602_924_085
+    assert compose_rates(r065, r_usdeur, RoundingMode.HalfEven)? == 602_924_085
+
+    assert (try compose_rates(0, RATE_SCALE, RoundingMode.HalfEven)) == .Err(Error.InvalidRate)
+    assert (try compose_rates(RATE_SCALE, 0, RoundingMode.HalfEven)) == .Err(Error.InvalidRate)
+    assert (try compose_rates(1, 1, RoundingMode.Floor)) == .Err(Error.InvalidRate)
+    assert compose_rates(1, 1, RoundingMode.Ceil)? == 1
+    assert (try compose_rates(std.u64.MAX, std.u64.MAX, RoundingMode.Floor)) == .Err(Error.Overflow)
+}
+
+// =============================================================================
+// 5. Deterministic Multi-Hop FX Triangulation Tests
+// =============================================================================
+
+test "triangulation: identity, direct, inverted, direct-over-inverted, and fresher-expiry preference" {
+    let book: FxBook = FxBook.new()
+    assert book.is_empty()
+    assert book.len() == 0
+
+    // Identity works on empty book even with max_hops == 0
+    let id: TriangulatedRate = find_rate(book, "USD", "USD", 100, 0, RoundingMode.HalfEven)?
+    assert id.rate_scaled == RATE_SCALE
+    assert id.hops == ["USD"]
+    assert id.valid_until_unix == std.u64.MAX
+
+    // Validation failures on find_rate & FxBook mutation
+    assert (try find_rate(book, "us", "USD", 100, 2, RoundingMode.HalfEven)) == .Err(Error.InvalidCurrency)
+    assert (try find_rate(book, "USD", "eu", 100, 2, RoundingMode.HalfEven)) == .Err(Error.InvalidCurrency)
+    assert (try find_rate(book, "USD", "EUR", 100, MAX_TRIANGULATION_HOPS + 1, RoundingMode.HalfEven)) == .Err(Error.InvalidHopLimit)
+    assert (try find_rate(book, "USD", "EUR", 100, 0, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+    assert (try find_rate(book, "USD", "EUR", 100, 3, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "USD", rate_scaled: RATE_SCALE, valid_until_unix: 500 })) == .Err(Error.InvalidQuote)
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: 0, valid_until_unix: 500 })) == .Err(Error.InvalidRate)
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: RATE_SCALE, valid_until_unix: 0 })) == .Err(Error.ExpiredQuote)
+    assert (try book.add_rate(FxRate { base_ccy: "us", quote_ccy: "EUR", rate_scaled: RATE_SCALE, valid_until_unix: 500 })) == .Err(Error.InvalidCurrency)
+    assert (try book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "eu", rate_scaled: RATE_SCALE, valid_until_unix: 500 })) == .Err(Error.InvalidCurrency)
+    assert (try book.add_two_way_quote(TwoWayQuote { base_ccy: "USD", quote_ccy: "EUR", bid_scaled: RATE_SCALE, ask_scaled: RATE_SCALE, valid_until_unix: 0 })) == .Err(Error.ExpiredQuote)
+    assert (try book.add_two_way_quote(TwoWayQuote { base_ccy: "USD", quote_ccy: "EUR", bid_scaled: 200, ask_scaled: 100, valid_until_unix: 500 })) == .Err(Error.InvalidQuote)
+
+    // Add USD -> JPY: older higher rate (155.0 @ 300), fresher lower rate (149.5 @ 600),
+    // same-expiry higher rate (150.0 @ 600), and older quote afterwards (152.0 @ 400).
+    // Freshest expiry must win even with a lower rate; same-expiry tie picks higher rate!
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("155.0")?, valid_until_unix: 300 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("149.5")?, valid_until_unix: 600 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("150.0")?, valid_until_unix: 600 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("152.0")?, valid_until_unix: 400 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("149.0")?, valid_until_unix: 600 })?
+    assert !book.is_empty()
+    assert book.len() == 5
+
+    // Direct 1-hop picks freshest expiry + highest rate tie-break (150.0 @ 600), also at exact MAX_TRIANGULATION_HOPS
+    let direct: TriangulatedRate = find_rate(book, "USD", "JPY", 100, MAX_TRIANGULATION_HOPS, RoundingMode.HalfEven)?
+    assert direct.rate_scaled == 150_000_000_000
+    assert direct.hops == ["USD", "JPY"]
+    assert direct.valid_until_unix == 600
+
+    // Inverted 1-hop JPY -> USD computes exact inv(150.0)
+    let inv: TriangulatedRate = find_rate(book, "JPY", "USD", 100, 3, RoundingMode.HalfEven)?
+    assert inv.rate_scaled == 6_666_667
+    assert inv.hops == ["JPY", "USD"]
+    assert inv.valid_until_unix == 600
+
+    // Adding direct JPY -> USD via add_two_way_quote overrides the inverted quote for JPY -> USD
+    book.add_two_way_quote(TwoWayQuote {
+        base_ccy: "JPY",
+        quote_ccy: "USD",
+        bid_scaled: parse_scaled_rate("0.006600000")?,
+        ask_scaled: parse_scaled_rate("0.006620000")?,
+        valid_until_unix: 550,
+    })?
+    let direct_jpy: TriangulatedRate = find_rate(book, "JPY", "USD", 100, 3, RoundingMode.HalfEven)?
+    assert direct_jpy.rate_scaled == 6_610_000
+    assert direct_jpy.valid_until_unix == 550
+    // While USD -> JPY STILL prefers its own direct quote (150.0) over inverting JPY -> USD!
+    let still_direct_usd: TriangulatedRate = find_rate(book, "USD", "JPY", 100, 3, RoundingMode.HalfEven)?
+    assert still_direct_usd.rate_scaled == 150_000_000_000
+    assert still_direct_usd.valid_until_unix == 600
+}
+
+test "triangulation: 2-hop, 3-hop, inverted-leg 2-hop, and Python Decimal parity" {
+    let book: FxBook = FxBook.new()
+    book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.654321000")?, valid_until_unix: 1000 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.921450000")?, valid_until_unix: 900 })?
+    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "GBP", rate_scaled: parse_scaled_rate("0.789123000")?, valid_until_unix: 800 })?
+    book.add_rate(FxRate { base_ccy: "GBP", quote_ccy: "CHF", rate_scaled: parse_scaled_rate("1.123456000")?, valid_until_unix: 700 })?
+
+    // 2-hop AUD -> USD -> EUR
+    let r2_even: TriangulatedRate = find_rate(book, "AUD", "EUR", 500, 2, RoundingMode.HalfEven)?
+    assert r2_even.hops == ["AUD", "USD", "EUR"]
+    assert r2_even.rate_scaled == 602_924_085
+    assert r2_even.valid_until_unix == 900
+    assert find_rate(book, "AUD", "EUR", 500, 2, RoundingMode.Ceil)?.rate_scaled == 602_924_086
+    // Insufficient hop limit fails cleanly
+    assert (try find_rate(book, "AUD", "EUR", 500, 1, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+
+    // 3-hop AUD -> USD -> GBP -> CHF
+    assert (try find_rate(book, "AUD", "CHF", 500, 2, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+    let r3_even: TriangulatedRate = find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.HalfEven)?
+    assert r3_even.hops == ["AUD", "USD", "GBP", "CHF"]
+    assert r3_even.rate_scaled == 580_084_990
+    assert r3_even.valid_until_unix == 700
+    assert find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.Ceil)?.rate_scaled == 580_084_992
+
+    // 2-hop with inverted second leg: AUD/USD + EUR/USD -> AUD -> USD -> EUR
+    let inv_book: FxBook = FxBook.new()
+    inv_book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.654321000")?, valid_until_unix: 1000 })?
+    inv_book.add_rate(FxRate { base_ccy: "EUR", quote_ccy: "USD", rate_scaled: parse_scaled_rate("1.085246000")?, valid_until_unix: 850 })?
+    let r_inv2_floor: TriangulatedRate = find_rate(inv_book, "AUD", "EUR", 500, 2, RoundingMode.Floor)?
+    assert r_inv2_floor.hops == ["AUD", "USD", "EUR"]
+    assert r_inv2_floor.rate_scaled == 602_924_129
+    assert r_inv2_floor.valid_until_unix == 850
+    assert find_rate(inv_book, "AUD", "EUR", 500, 2, RoundingMode.HalfEven)?.rate_scaled == 602_924_130
+}
+
+test "triangulation: deterministic lexicographic tie-breaking, cycles, stale exclusion, and overflow skip" {
+    // Book A inserts USD path first, GBP path second
+    let book_a: FxBook = FxBook.new()
+    book_a.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.650000000")?, valid_until_unix: 1000 })?
+    book_a.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.920000000")?, valid_until_unix: 1000 })?
+    book_a.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "GBP", rate_scaled: parse_scaled_rate("0.520000000")?, valid_until_unix: 1000 })?
+    book_a.add_rate(FxRate { base_ccy: "GBP", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("1.150000000")?, valid_until_unix: 1000 })?
+
+    // Book B inserts GBP path first, USD path second
+    let book_b: FxBook = FxBook.new()
+    book_b.add_rate(FxRate { base_ccy: "GBP", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("1.150000000")?, valid_until_unix: 1000 })?
+    book_b.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "GBP", rate_scaled: parse_scaled_rate("0.520000000")?, valid_until_unix: 1000 })?
+    book_b.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.920000000")?, valid_until_unix: 1000 })?
+    book_b.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.650000000")?, valid_until_unix: 1000 })?
+
+    let ra: TriangulatedRate = find_rate(book_a, "AUD", "EUR", 500, 3, RoundingMode.HalfEven)?
+    let rb: TriangulatedRate = find_rate(book_b, "AUD", "EUR", 500, 3, RoundingMode.HalfEven)?
+    assert ra == rb
+    assert ra.hops == ["AUD", "GBP", "EUR"]
+
+    // Variable-length currency codes: "USD" < "USDC" lexicographically
+    let var_book: FxBook = FxBook.new()
+    var_book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USDC", rate_scaled: parse_scaled_rate("0.660000000")?, valid_until_unix: 1000 })?
+    var_book.add_rate(FxRate { base_ccy: "USDC", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.910000000")?, valid_until_unix: 1000 })?
+    var_book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.650000000")?, valid_until_unix: 1000 })?
+    var_book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.920000000")?, valid_until_unix: 1000 })?
+    let r_var: TriangulatedRate = find_rate(var_book, "AUD", "EUR", 500, 3, RoundingMode.HalfEven)?
+    assert r_var.hops == ["AUD", "USD", "EUR"]
+
+    // Stale-quote exclusion: direct AUD -> EUR expires at 500; at now=500 must fall back to 2-hop
+    book_a.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "EUR", rate_scaled: parse_scaled_rate("0.600000000")?, valid_until_unix: 500 })?
+    let live_direct: TriangulatedRate = find_rate(book_a, "AUD", "EUR", 499, 3, RoundingMode.HalfEven)?
+    assert live_direct.hops == ["AUD", "EUR"]
+    let stale_fallback: TriangulatedRate = find_rate(book_a, "AUD", "EUR", 500, 3, RoundingMode.HalfEven)?
+    assert stale_fallback.hops == ["AUD", "GBP", "EUR"]
+    // At now=1000 every quote is expired -> Error.NoRoute
+    assert (try find_rate(book_a, "AUD", "EUR", 1000, 3, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+
+    // Cycle protection on dense cyclic graph with unreachable target
+    let cyc: FxBook = FxBook.new()
+    cyc.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    cyc.add_rate(FxRate { base_ccy: "USD", quote_ccy: "GBP", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    cyc.add_rate(FxRate { base_ccy: "GBP", quote_ccy: "AUD", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    assert (try find_rate(cyc, "AUD", "CHF", 100, 6, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+
+    // Overflowing 2-hop leg (via BBB) is skipped so valid path via CCC still succeeds
+    let ov_book: FxBook = FxBook.new()
+    ov_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    ov_book.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "ZZZ", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    ov_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "CCC", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    ov_book.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "ZZZ", rate_scaled: 2 * RATE_SCALE, valid_until_unix: 1000 })?
+    let r_ov: TriangulatedRate = find_rate(ov_book, "AAA", "ZZZ", 100, 3, RoundingMode.Floor)?
+    assert r_ov.hops == ["AAA", "CCC", "ZZZ"]
+    assert r_ov.rate_scaled == 2 * RATE_SCALE
+
+    // Direct quote MUST suppress derived inverse of the reverse pair (never shadow direct with inverse),
+    // while unrelated edges sharing src or dst MUST NOT suppress legitimate inversions!
+    let dir_sup: FxBook = FxBook.new()
+    dir_sup.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    dir_sup.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "AAA", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    dir_sup.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "ZZZ", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    assert (try find_rate(dir_sup, "AAA", "ZZZ", 100, 2, RoundingMode.Floor)) == .Err(Error.NoRoute)
+    // Shared-src / shared-dst edges (AAA->DDD, EEE->ZZZ) must NOT block inverting BBB->ZZZ or AAA->DDD
+    dir_sup.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "DDD", rate_scaled: 2 * RATE_SCALE, valid_until_unix: 1000 })?
+    dir_sup.add_rate(FxRate { base_ccy: "DDD", quote_ccy: "EEE", rate_scaled: 4 * RATE_SCALE, valid_until_unix: 1000 })?
+    assert find_rate(dir_sup, "DDD", "AAA", 100, 1, RoundingMode.HalfEven)?.rate_scaled == 500_000_000
+    assert find_rate(dir_sup, "EEE", "DDD", 100, 1, RoundingMode.HalfEven)?.rate_scaled == 250_000_000
+}
+
+// =============================================================================
+// 6. Seeded Fuzz Test (128-bit Math, Parsing, Conversions & Triangulation)
+// =============================================================================
+
+priv fn wide_add_u64(w: Wide128, x: u64) -> Wide128 {
+    let lo: u64 = w.lo.wrapping_add(x)
+    let carry: u64 = if lo < w.lo { 1 } else { 0 }
+    Wide128 { hi: w.hi.wrapping_add(carry), lo }
+}
+
+test "seeded fuzz: 128-bit division, rounding monotonicity, rate roundtrip, and triangulation determinism" (seed: u64, mut t: std.Tape) {
+    // 1. Exact 128-by-64 division algebraic identity: q * d + r == a * b and r < d
+    for _ in 0..8 {
+        let a: u64 = t.pick(1_000_000_000_000) + 1
+        let b: u64 = t.pick(1_000_000_000_000) + 1
+        let prod: Wide128 = mul_u64_wide(a, b)
+        let d: u64 = prod.hi + 1 + t.pick(1_000_000_000)
+        let (q, r) = div_rem_u128_by_u64(prod, d)?
+        assert r < d
+        let recon: Wide128 = wide_add_u64(mul_u64_wide(q, d), r)
+        assert recon == prod
+    }
+
+    // 2. Rounding ordering invariant: Floor <= HalfEven <= Ceil, Floor <= HalfUp <= Ceil, Ceil - Floor <= 1
+    for _ in 0..8 {
+        let amt: u64 = t.pick(10_000_000_000)
+        let base_dec: u8 = t.pick(5).to_u8()
+        let quote_dec: u8 = t.pick(5).to_u8()
+        let rate: u64 = 1 + t.pick(500_000_000_000)
+        let fl: u64 = convert_minor_units(amt, base_dec, quote_dec, rate, RoundingMode.Floor)?
+        let ce: u64 = convert_minor_units(amt, base_dec, quote_dec, rate, RoundingMode.Ceil)?
+        let hu: u64 = convert_minor_units(amt, base_dec, quote_dec, rate, RoundingMode.HalfUp)?
+        let he: u64 = convert_minor_units(amt, base_dec, quote_dec, rate, RoundingMode.HalfEven)?
+        assert fl <= hu && hu <= ce
+        assert fl <= he && he <= ce
+        assert ce - fl <= 1
+    }
+
+    // 3. Rate format <-> parse exact roundtrip & non-trapping fuzz on arbitrary ASCII
+    let r_sample: u64 = 1 + t.pick(1_000_000_000_000_000)
+    assert parse_scaled_rate(format_scaled_rate(r_sample))? == r_sample
+
+    for _ in 0..12 {
+        let n: u64 = t.pick(32)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for _ in 0..n {
+            buf.push_byte((t.pick(95) + 32).to_u8())
+        }
+        let s: str = buf.to_str() ?? ""
+        let _ = try parse_scaled_rate(s)
+        let _ = try validate_currency_code(s)
+    }
+
+    // 4. Random 5-currency graph: insertion-order independence & cycle-free invariant
+    let ccys: [str; 5] = ["AUD", "EUR", "GBP", "JPY", "USD"]
+    let raw_quotes: Vec<FxRate> = []
+    let num_quotes: u64 = 2 + t.pick(8)
+    let now: u64 = 500
+    for _ in 0..num_quotes {
+        let i: u64 = t.pick(5)
+        let j_off: u64 = 1 + t.pick(4)
+        let j: u64 = (i + j_off) % 5
+        let rate: u64 = 100_000_000 + t.pick(2_000_000_000)
+        let exp: u64 = 400 + t.pick(400)
+        raw_quotes.push(FxRate {
+            base_ccy: ccys[i].clone(),
+            quote_ccy: ccys[j].clone(),
+            rate_scaled: rate,
+            valid_until_unix: exp,
+        })
+    }
+
+    let fwd_book: FxBook = FxBook.new()
+    let rev_book: FxBook = FxBook.new()
+    for i in 0..raw_quotes.len() {
+        fwd_book.add_rate(raw_quotes[i].clone())?
+    }
+    let idx: u64 = raw_quotes.len()
+    while idx > 0 {
+        idx -= 1
+        rev_book.add_rate(raw_quotes[idx].clone())?
+    }
+
+    let src: str = ccys[t.pick(5)].clone()
+    let dst: str = ccys[t.pick(5)].clone()
+    let res_fwd: Result<TriangulatedRate, Error> = try find_rate(fwd_book, src, dst, now, 3, RoundingMode.HalfEven)
+    let res_rev: Result<TriangulatedRate, Error> = try find_rate(rev_book, src, dst, now, 3, RoundingMode.HalfEven)
+    assert res_fwd.is_ok() == res_rev.is_ok()
+    if res_fwd is .Ok(tr_f) {
+        if res_rev is .Ok(tr_r) {
+            assert tr_f == tr_r
+            assert tr_f.valid_until_unix > now
+            assert tr_f.hops.len() <= 4
+            assert tr_f.hops[0] == src
+            assert tr_f.hops[tr_f.hops.len() - 1] == dst
+            // Strict cycle-free check on returned hops
+            for a_i in 0..tr_f.hops.len() {
+                for b_i in (a_i + 1)..tr_f.hops.len() {
+                    assert tr_f.hops[a_i] != tr_f.hops[b_i]
+                }
+            }
+        }
+    }
+}

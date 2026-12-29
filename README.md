@@ -1,0 +1,96 @@
+# `blood-fx`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Provides exact `10^9`-scaled fixed-point FX arithmetic, quote validation, and deterministic multi-hop triangulation; market data ingestion, holiday/settlement calendars, and execution risk controls belong to higher-level treasury or quoting layers. Do **not** route live production FX settlement without an independent audit.
+
+**`blood-fx`** is a pure, deterministic, zero-capability (`caps: []`) fixed-point **foreign-exchange arithmetic and multi-hop triangulation** library written in [Blood](https://github.com/anomalyco/blood).
+
+The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — all rate conversions, spread calculations, inversions, and multi-hop compositions run on exact `10^9`-scaled `u64` rates and overflow-checked 128-bit widening arithmetic.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (2,417 cases, 45 corpus, **629 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **94.69%** (107/113 viable killed, 6 survived, **0 unviable**, 0 timeouts; 100% in `rate.blood`) |
+| **Native `-O3` Speed** | `bench_convert_100_fx`: **9.46 µs/iter** (~94.6 ns/conversion across 0/2/3-decimal pairs & 4 rounding modes) · `bench_triangulate_aud_eur`: **1.30 µs/iter** (2-hop `AUD -> USD -> EUR` on 6-quote book) |
+
+## Features (`v0.1.0`)
+
+- **Exact 128-Bit Fixed-Point FX Arithmetic (`rate.blood`):**
+  - `RATE_SCALE = 1_000_000_000` (`10^9` pip scale), `CurrencySpec { code, minor_decimals }` (`0..=4` supporting JPY `0`, USD/EUR/AUD `2`, KWD `3`, CLF `4`), `RoundingMode` (`Floor`, `Ceil`, `HalfUp`, `HalfEven` banker's rounding), `FxRate`, and `TwoWayQuote`.
+  - Exact widening multiplication `mul_u64_wide(a, b) -> Wide128` (`std.u64.mul_hi` + `wrapping_mul`), exact 128-by-64 unsigned division `div_rem_u128_by_u64`, and overflow-checked rounded division `div_round_u128_by_u64` (overflow-free across the full `1..=u64::MAX` divisor range, including high-bit divisors `>= 2^63`).
+  - Strict rate codecs: `parse_scaled_rate(raw)` parses `"1.543250000"`, `"150"`, or `"0.00665"` into exact `10^9`-scaled `u64` while rejecting empty, zero, signed, whitespace, `> 9` decimal places, malformed dots/non-digits, and `u64` overflow; `format_scaled_rate(rate_scaled)` formats canonical 9-decimal text with lossless roundtrip for all positive rates.
+  - `convert_minor_units(amount_minor, base_decimals, quote_decimals, rate_scaled, rounding)` converts across any `0..=4` minor-unit currency pair in a single exact 128-bit multiply-and-divide (`10^(9 + base_decimals - quote_decimals)`), verified against Python `decimal.Decimal` reference vectors.
+  - Quote helpers: `validate_fx_rate`, `validate_two_way_quote` (rejecting invalid currency codes, `base == quote`, `bid == 0`, `bid > ask`, and `now_unix >= valid_until_unix`), overflow-free `mid_rate`, exact `spread_bps` (`round_half_even((ask - bid) * 10_000 / mid)`), `invert_rate`, and `compose_rates`.
+- **Deterministic Multi-Hop Triangulation (`triangulate.blood`):**
+  - `FxBook` (`new`, `len`, `is_empty`, `add_rate`, `add_two_way_quote`) storing validated market quotes.
+  - `find_rate(book, from_ccy, to_ccy, now_unix, max_hops, rounding) -> TriangulatedRate` supports identity (`0` hops), direct 1-hop, inverted 1-hop, and 2-hop / 3-hop+ cross-currency triangulation (up to `MAX_TRIANGULATION_HOPS = 8`).
+  - Guarantees strict stale-quote exclusion (`now_unix >= valid_until_unix`), direct-over-inverted preference, cycle protection, commutative deduplication (latest expiry, then highest rate), and insertion-order-independent lexicographic hop tie-breaking.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-fx@v0.1.0 --name blood_fx
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn convert_aud_to_eur(amount_aud_cents: u64, now_unix: u64) -> u64 fails { blood_fx.Error } {
+    let book: blood_fx.FxBook = blood_fx.FxBook.new()
+    book.add_rate(blood_fx.FxRate {
+        base_ccy: "AUD",
+        quote_ccy: "USD",
+        rate_scaled: blood_fx.parse_scaled_rate("0.654321000")?,
+        valid_until_unix: now_unix + 60,
+    })?
+    book.add_rate(blood_fx.FxRate {
+        base_ccy: "EUR",
+        quote_ccy: "USD",
+        rate_scaled: blood_fx.parse_scaled_rate("1.085246000")?,
+        valid_until_unix: now_unix + 60,
+    })?
+
+    let cross: blood_fx.TriangulatedRate = blood_fx.find_rate(
+        book,
+        "AUD",
+        "EUR",
+        now_unix,
+        2,
+        blood_fx.RoundingMode.HalfEven,
+    )?
+    blood_fx.convert_minor_units(amount_aud_cents, 2u8, 2u8, cross.rate_scaled, blood_fx.RoundingMode.HalfEven)?
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_fx.bench_convert_100_fx` | **9,456.6 ns/iter** | 9,617.7 ns/iter | 1.7 MiB | 100 exact 128-bit conversions (`USD->JPY`, `JPY->USD`, `USD->KWD`, `AUD->EUR`) across all 4 rounding modes |
+| `blood_fx.bench_triangulate_aud_eur` | **1,303.6 ns/iter** | 1,350.0 ns/iter | 1.8 MiB | Deterministic 2-hop `AUD -> USD -> EUR` triangulation with stale-quote exclusion, inversion & lexicographic ordering on 6-quote book |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

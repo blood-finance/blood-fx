@@ -1,0 +1,347 @@
+namespace blood_fx
+
+/// Fixed-point FX rate scale: `10^9` (9 decimal places / sub-pip precision).
+pub const RATE_SCALE: u64 = 1_000_000_000
+
+/// Maximum supported currency minor-unit decimal places (`0..=4`, covering JPY/USD/KWD/CLF).
+pub const MAX_MINOR_DECIMALS: u8 = 4u8
+
+/// Basis-point scale (`10_000 bps = 100%`).
+pub const BPS_SCALE: u64 = 10_000
+
+/// Maximum fractional digits accepted by `parse_scaled_rate`.
+pub const MAX_RATE_DECIMALS: u64 = 9
+
+/// Typed recoverable errors for FX rate parsing, arithmetic, quote validation, and triangulation.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidRate
+    InvalidCurrency
+    InvalidQuote
+    ExpiredQuote
+    Overflow
+    DivisionByZero
+    NoRoute
+    InvalidHopLimit
+}
+
+/// Exact integer rounding modes for FX conversions, rate inversion, and multi-hop composition.
+@derive(Copy, Eq, Hash, Show)
+pub enum RoundingMode {
+    Floor
+    Ceil
+    HalfUp
+    HalfEven
+}
+
+/// ISO-style currency specification with exact minor-unit decimal exponent (`0..=4`).
+@derive(Eq, Hash, Show)
+pub struct CurrencySpec {
+    pub code: str
+    pub minor_decimals: u8
+}
+
+/// Single-sided directed FX quote: `1 base_ccy = (rate_scaled / 10^9) quote_ccy`.
+@derive(Eq, Hash, Show)
+pub struct FxRate {
+    pub base_ccy: str
+    pub quote_ccy: str
+    pub rate_scaled: u64
+    pub valid_until_unix: u64
+}
+
+/// Two-way FX market quote with bid and ask rates scaled by `RATE_SCALE` (`10^9`).
+@derive(Eq, Hash, Show)
+pub struct TwoWayQuote {
+    pub base_ccy: str
+    pub quote_ccy: str
+    pub bid_scaled: u64
+    pub ask_scaled: u64
+    pub valid_until_unix: u64
+}
+
+/// Exact unsigned 128-bit integer represented as `(hi * 2^64 + lo)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Wide128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Validates a currency code: 3..=8 ASCII uppercase letters (`'A'..'Z'`).
+pub fn validate_currency_code(code: str) fails { Error } {
+    let bytes: [u8] = code
+    let n: u64 = bytes.len()
+    if n < 3 || n > 8 {
+        fail Error.InvalidCurrency
+    }
+    for i in 0..n {
+        let ch: u8 = bytes[i]
+        if ch < 'A' || ch > 'Z' {
+            fail Error.InvalidCurrency
+        }
+    }
+}
+
+/// Validates a `CurrencySpec` (`code` is valid uppercase ASCII and `minor_decimals <= 4`).
+pub fn validate_currency_spec(spec: CurrencySpec) fails { Error } {
+    validate_currency_code(spec.code)?
+    if spec.minor_decimals > MAX_MINOR_DECIMALS {
+        fail Error.InvalidCurrency
+    }
+}
+
+/// Constructs a validated `CurrencySpec`.
+pub fn CurrencySpec.new(code: str, minor_decimals: u8) -> CurrencySpec fails { Error } {
+    let spec: CurrencySpec = CurrencySpec { code: code.clone(), minor_decimals }
+    validate_currency_spec(spec)?
+    spec
+}
+
+/// Exact widening multiplication `a * b -> Wide128 { hi, lo }` using `std.u64.mul_hi`
+/// and `wrapping_mul`. Never overflows and uses zero floating-point operations.
+pub fn mul_u64_wide(a: u64, b: u64) -> Wide128 {
+    Wide128 {
+        hi: std.u64.mul_hi(a, b),
+        lo: a.wrapping_mul(b),
+    }
+}
+
+/// Exact 128-by-64 unsigned division returning `(quotient, remainder)`.
+///
+/// Fails with `Error.DivisionByZero` if `divisor == 0`, or `Error.Overflow` if the exact
+/// quotient does not fit in `u64` (i.e. `value.hi >= divisor`).
+pub fn div_rem_u128_by_u64(value: Wide128, divisor: u64) -> (u64, u64) fails { Error } {
+    if divisor == 0 {
+        fail Error.DivisionByZero
+    }
+    if value.hi >= divisor {
+        fail Error.Overflow
+    }
+    let rem: u64 = value.hi
+    let quot: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let bit: u64 = (value.lo >> shift) & 1
+        let carry: bool = (rem >> 63) != 0
+        rem = ((rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | bit
+        if carry || rem >= divisor {
+            rem = rem.wrapping_sub(divisor)
+            quot |= 1u64 << shift
+        }
+    }
+    (quot, rem)
+}
+
+/// Exact 128-by-64 unsigned division with explicit `RoundingMode` (`Floor`, `Ceil`, `HalfUp`,
+/// `HalfEven` banker's rounding). Overflow-checked on both quotient and rounding carry.
+pub fn div_round_u128_by_u64(value: Wide128, divisor: u64, rounding: RoundingMode) -> u64 fails { Error } {
+    let (quot, rem) = div_rem_u128_by_u64(value, divisor)?
+    let round_up: bool = match rounding {
+        RoundingMode.Floor => false
+        RoundingMode.Ceil => rem > 0
+        RoundingMode.HalfUp => rem >= divisor - rem
+        RoundingMode.HalfEven => {
+            let other: u64 = divisor - rem
+            if rem > other {
+                true
+            } else if rem < other {
+                false
+            } else {
+                (quot & 1) == 1
+            }
+        }
+    }
+    if round_up {
+        quot.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        quot
+    }
+}
+
+/// Parses a strictly positive decimal FX rate string (e.g. `"1.543250000"`, `"150"`, `"0.00665"`)
+/// into an exact `10^9`-scaled `u64`.
+///
+/// Rejects empty strings, signs (`+`/`-`), whitespace, zero values, leading/trailing dots,
+/// multiple dots, `> 9` fractional digits, non-ASCII digits, and `u64` overflow.
+pub fn parse_scaled_rate(raw: str) -> u64 fails { Error } {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+
+    // Pass 1: validate syntax strictly so malformed inputs always yield Error.InvalidRate.
+    let dot_idx: u64 = n
+    for i in 0..n {
+        let ch: u8 = bytes[i]
+        if ch == '.' {
+            if dot_idx != n {
+                fail Error.InvalidRate
+            }
+            dot_idx = i
+        } else if ch < '0' || ch > '9' {
+            fail Error.InvalidRate
+        }
+    }
+
+    let int_end: u64 = dot_idx
+    if int_end == 0 {
+        fail Error.InvalidRate
+    }
+    if dot_idx != n {
+        let frac_len: u64 = n - dot_idx - 1
+        if frac_len == 0 || frac_len > MAX_RATE_DECIMALS {
+            fail Error.InvalidRate
+        }
+    }
+
+    // Pass 2: exact overflow-checked accumulation.
+    let int_val: u64 = 0
+    for i in 0..int_end {
+        let digit: u64 = (bytes[i] - '0').to_u64()
+        let next: u64 = int_val.checked_mul(10) catch { _ => fail Error.Overflow }
+        int_val = next.checked_add(digit) catch { _ => fail Error.Overflow }
+    }
+    let scaled_int: u64 = int_val.checked_mul(RATE_SCALE) catch { _ => fail Error.Overflow }
+
+    let frac_val: u64 = 0
+    if dot_idx != n {
+        let frac_len: u64 = n - dot_idx - 1
+        for i in (dot_idx + 1)..n {
+            let digit: u64 = (bytes[i] - '0').to_u64()
+            frac_val = frac_val * 10 + digit
+        }
+        for _ in frac_len..MAX_RATE_DECIMALS {
+            frac_val *= 10
+        }
+    }
+
+    let total: u64 = scaled_int.checked_add(frac_val) catch { _ => fail Error.Overflow }
+    if total == 0 {
+        fail Error.InvalidRate
+    }
+    total
+}
+
+/// Formats a `10^9`-scaled FX rate into exact canonical 9-decimal text (e.g. `"1.543250000"`).
+pub fn format_scaled_rate(rate_scaled: u64) -> str {
+    let whole: u64 = rate_scaled / RATE_SCALE
+    let frac: u64 = rate_scaled % RATE_SCALE
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    let div: u64 = 100_000_000
+    while div > 0 {
+        let digit: u64 = (frac / div) % 10
+        std.text.push_u64(mut out, digit)
+        div /= 10
+    }
+    out
+}
+
+/// Converts an integer minor-unit amount between any two currencies with `0..=4` minor decimals
+/// (e.g. JPY `0`, USD `2`, KWD `3`, CLF `4`) using exact 128-bit widening arithmetic and
+/// explicit `RoundingMode`.
+pub fn convert_minor_units(
+    amount_minor: u64,
+    base_decimals: u8,
+    quote_decimals: u8,
+    rate_scaled: u64,
+    rounding: RoundingMode,
+) -> u64 fails { Error } {
+    if base_decimals > MAX_MINOR_DECIMALS || quote_decimals > MAX_MINOR_DECIMALS {
+        fail Error.InvalidCurrency
+    }
+    if rate_scaled == 0 {
+        fail Error.InvalidRate
+    }
+    // Exact divisor is 10^(9 + base_decimals - quote_decimals), always in [10^5, 10^13].
+    let exp: u64 = 9 + base_decimals.to_u64() - quote_decimals.to_u64()
+    let divisor: u64 = 1
+    for _ in 0..exp {
+        divisor *= 10
+    }
+    let wide_num: Wide128 = mul_u64_wide(amount_minor, rate_scaled)
+    div_round_u128_by_u64(wide_num, divisor, rounding)?
+}
+
+/// Validates a single-sided `FxRate` against `now_unix`.
+///
+/// Rejects invalid currency codes, `base_ccy == quote_ccy`, `rate_scaled == 0`,
+/// and expired quotes (`now_unix >= valid_until_unix`).
+pub fn validate_fx_rate(rate: FxRate, now_unix: u64) fails { Error } {
+    validate_currency_code(rate.base_ccy)?
+    validate_currency_code(rate.quote_ccy)?
+    if rate.base_ccy == rate.quote_ccy {
+        fail Error.InvalidQuote
+    }
+    if rate.rate_scaled == 0 {
+        fail Error.InvalidRate
+    }
+    if now_unix >= rate.valid_until_unix {
+        fail Error.ExpiredQuote
+    }
+}
+
+/// Validates a `TwoWayQuote` against `now_unix`.
+///
+/// Rejects invalid currency codes, `base_ccy == quote_ccy`, `bid_scaled == 0`,
+/// `bid_scaled > ask_scaled`, and expired quotes (`now_unix >= valid_until_unix`).
+pub fn validate_two_way_quote(q: TwoWayQuote, now_unix: u64) fails { Error } {
+    validate_currency_code(q.base_ccy)?
+    validate_currency_code(q.quote_ccy)?
+    if q.base_ccy == q.quote_ccy {
+        fail Error.InvalidQuote
+    }
+    if q.bid_scaled == 0 || q.bid_scaled > q.ask_scaled {
+        fail Error.InvalidQuote
+    }
+    if now_unix >= q.valid_until_unix {
+        fail Error.ExpiredQuote
+    }
+}
+
+/// Computes the overflow-free floor midpoint `bid + (ask - bid) / 2` of a valid `TwoWayQuote`.
+pub fn mid_rate(q: TwoWayQuote) -> u64 fails { Error } {
+    validate_currency_code(q.base_ccy)?
+    validate_currency_code(q.quote_ccy)?
+    if q.base_ccy == q.quote_ccy {
+        fail Error.InvalidQuote
+    }
+    if q.bid_scaled == 0 || q.bid_scaled > q.ask_scaled {
+        fail Error.InvalidQuote
+    }
+    q.bid_scaled + (q.ask_scaled - q.bid_scaled) / 2
+}
+
+/// Computes the bid-ask spread in basis points relative to the midpoint:
+/// `round_half_even(((ask - bid) * 10_000) / mid)` using exact 128-bit arithmetic.
+pub fn spread_bps(q: TwoWayQuote) -> u64 fails { Error } {
+    let mid: u64 = mid_rate(q)?
+    let diff: u64 = q.ask_scaled - q.bid_scaled
+    let wide_num: Wide128 = mul_u64_wide(diff, BPS_SCALE)
+    div_round_u128_by_u64(wide_num, mid, RoundingMode.HalfEven)?
+}
+
+/// Computes the exact inverted `10^9`-scaled rate `round(10^18 / rate_scaled)` under `rounding`.
+///
+/// Fails with `Error.InvalidRate` if `rate_scaled == 0` or if the rounded inverse underflows to `0`.
+pub fn invert_rate(rate_scaled: u64, rounding: RoundingMode) -> u64 fails { Error } {
+    if rate_scaled == 0 {
+        fail Error.InvalidRate
+    }
+    let scale_sq: Wide128 = mul_u64_wide(RATE_SCALE, RATE_SCALE)
+    let inv: u64 = div_round_u128_by_u64(scale_sq, rate_scaled, rounding)?
+    if inv == 0 {
+        fail Error.InvalidRate
+    }
+    inv
+}
+
+/// Composes two consecutive `10^9`-scaled FX legs `A -> B` and `B -> C` into `A -> C`:
+/// `round((r1_scaled * r2_scaled) / 10^9)` using exact 128-bit arithmetic.
+pub fn compose_rates(r1_scaled: u64, r2_scaled: u64, rounding: RoundingMode) -> u64 fails { Error } {
+    let prod: Wide128 = mul_u64_wide(r1_scaled, r2_scaled)
+    let composed: u64 = div_round_u128_by_u64(prod, RATE_SCALE, rounding)?
+    if composed == 0 {
+        fail Error.InvalidRate
+    }
+    composed
+}

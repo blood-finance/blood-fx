@@ -1,0 +1,266 @@
+namespace blood_fx
+
+/// Maximum hop depth accepted by `find_rate`.
+pub const MAX_TRIANGULATION_HOPS: u64 = 8
+
+/// Result of deterministic FX triangulation across `0..=max_hops` live quotes.
+@derive(Eq, Show)
+pub struct TriangulatedRate {
+    pub from_ccy: str
+    pub to_ccy: str
+    pub rate_scaled: u64
+    pub hops: Vec<str>
+    pub valid_until_unix: u64
+}
+
+/// In-memory FX quote book supporting deterministic direct, inverted, and multi-hop triangulation.
+pub struct FxBook {
+    quotes: Vec<FxRate>
+}
+
+/// Creates an empty `FxBook`.
+pub fn FxBook.new() -> FxBook {
+    FxBook { quotes: [] }
+}
+
+/// Returns the number of stored quotes in the book.
+pub fn FxBook.len(book: FxBook) -> u64 {
+    book.quotes.len()
+}
+
+/// Returns `true` when the book contains no quotes.
+pub fn FxBook.is_empty(book: FxBook) -> bool {
+    book.quotes.is_empty()
+}
+
+/// Inserts a validated `FxRate` into the book (`valid_until_unix > 0`, `rate_scaled > 0`,
+/// valid distinct currency codes).
+pub fn FxBook.add_rate(mut book: FxBook, rate: FxRate) fails { Error } {
+    validate_currency_code(rate.base_ccy)?
+    validate_currency_code(rate.quote_ccy)?
+    if rate.base_ccy == rate.quote_ccy {
+        fail Error.InvalidQuote
+    }
+    if rate.rate_scaled == 0 {
+        fail Error.InvalidRate
+    }
+    if rate.valid_until_unix == 0 {
+        fail Error.ExpiredQuote
+    }
+    book.quotes.push(rate.clone())
+}
+
+/// Inserts the midpoint of a validated `TwoWayQuote` into the book.
+pub fn FxBook.add_two_way_quote(mut book: FxBook, quote: TwoWayQuote) fails { Error } {
+    let mid: u64 = mid_rate(quote)?
+    if quote.valid_until_unix == 0 {
+        fail Error.ExpiredQuote
+    }
+    book.quotes.push(FxRate {
+        base_ccy: quote.base_ccy.clone(),
+        quote_ccy: quote.quote_ccy.clone(),
+        rate_scaled: mid,
+        valid_until_unix: quote.valid_until_unix,
+    })
+}
+
+priv struct DirectedEdge {
+    src: str
+    dst: str
+    rate_scaled: u64
+    valid_until_unix: u64
+}
+
+priv struct SearchNode {
+    ccy: str
+    rate_scaled: u64
+    valid_until_unix: u64
+    hops: Vec<str>
+}
+
+priv fn str_less_than(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = std.num.min(ab.len(), bb.len())
+    for i in 0..min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn upsert_direct_edge(mut edges: Vec<DirectedEdge>, move candidate: DirectedEdge) {
+    for i in 0..edges.len() {
+        if edges[i].src == candidate.src && edges[i].dst == candidate.dst {
+            // Commutative tie-break: latest expiry wins, then highest scaled rate.
+            let should_replace: bool = if candidate.valid_until_unix != edges[i].valid_until_unix {
+                candidate.valid_until_unix > edges[i].valid_until_unix
+            } else {
+                candidate.rate_scaled > edges[i].rate_scaled
+            }
+            if should_replace {
+                edges[i] = move candidate
+            }
+            return
+        }
+    }
+    edges.push(move candidate)
+}
+
+priv fn has_edge(edges: [DirectedEdge], src: str, dst: str) -> bool {
+    for i in 0..edges.len() {
+        if edges[i].src == src && edges[i].dst == dst {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_edges(mut edges: Vec<DirectedEdge>) {
+    let n: u64 = edges.len()
+    let i: u64 = 1
+    while i < n {
+        let j: u64 = i
+        while j > 0 && str_less_than(edges[j].dst, edges[j - 1].dst) {
+            let tmp: DirectedEdge = edges[j - 1].clone()
+            edges[j - 1] = edges[j].clone()
+            edges[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn build_live_edges(book: FxBook, now_unix: u64, rounding: RoundingMode) -> Vec<DirectedEdge> {
+    let edges: Vec<DirectedEdge> = []
+    // Phase 1: deduplicate live direct quotes per (base_ccy, quote_ccy).
+    for i in 0..book.quotes.len() {
+        let q: view FxRate = book.quotes[i]
+        if now_unix >= q.valid_until_unix {
+            continue
+        }
+        upsert_direct_edge(mut edges, DirectedEdge {
+            src: q.base_ccy.clone(),
+            dst: q.quote_ccy.clone(),
+            rate_scaled: q.rate_scaled,
+            valid_until_unix: q.valid_until_unix,
+        })
+    }
+    // Phase 2: derive inverted edges only when no direct quote exists for the reverse pair.
+    let direct_count: u64 = edges.len()
+    for i in 0..direct_count {
+        let rev_src: str = edges[i].dst.clone()
+        let rev_dst: str = edges[i].src.clone()
+        if has_edge(edges.view_of()[0..direct_count], rev_src, rev_dst) {
+            continue
+        }
+        let inv_res: Result<u64, Error> = try invert_rate(edges[i].rate_scaled, rounding)
+        if inv_res is .Ok(inv_rate) {
+            edges.push(DirectedEdge {
+                src: rev_src,
+                dst: rev_dst,
+                rate_scaled: inv_rate,
+                valid_until_unix: edges[i].valid_until_unix,
+            })
+        }
+    }
+    sort_edges(mut edges)
+    edges
+}
+
+/// Finds a deterministic FX rate from `from_ccy` to `to_ccy` using up to `max_hops` live quotes
+/// (`now_unix < valid_until_unix`).
+///
+/// Guarantees:
+/// - **Identity**: `from_ccy == to_ccy` returns `RATE_SCALE` with 0 hops (`[from_ccy]`).
+/// - **Minimum hops**: prefers direct/inverted 1-hop quotes over 2-hop, 2-hop over 3-hop, etc.
+/// - **Direct over inverted**: when both `A/B` and `B/A` are live, uses direct `A/B` directly.
+/// - **Deterministic lexicographic ordering**: independent of insertion order, breaks equal-hop
+///   ties by choosing the lexicographically smallest currency hop sequence.
+/// - **Cycle protection**: no currency is visited more than once.
+/// - **Stale-quote exclusion**: ignores any quote with `now_unix >= valid_until_unix`.
+pub fn find_rate(
+    book: FxBook,
+    from_ccy: str,
+    to_ccy: str,
+    now_unix: u64,
+    max_hops: u64,
+    rounding: RoundingMode,
+) -> TriangulatedRate fails { Error } {
+    validate_currency_code(from_ccy)?
+    validate_currency_code(to_ccy)?
+    if max_hops > MAX_TRIANGULATION_HOPS {
+        fail Error.InvalidHopLimit
+    }
+    if from_ccy == to_ccy {
+        return TriangulatedRate {
+            from_ccy: from_ccy.clone(),
+            to_ccy: to_ccy.clone(),
+            rate_scaled: RATE_SCALE,
+            hops: [from_ccy.clone()],
+            valid_until_unix: std.u64.MAX,
+        }
+    }
+
+    let edges: Vec<DirectedEdge> = build_live_edges(book, now_unix, rounding)
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(from_ccy.clone())
+
+    let frontier: Vec<SearchNode> = [
+        SearchNode {
+            ccy: from_ccy.clone(),
+            rate_scaled: 0,
+            valid_until_unix: std.u64.MAX,
+            hops: [from_ccy.clone()],
+        },
+    ]
+
+    for _ in 0..max_hops {
+        let next_frontier: Vec<SearchNode> = []
+        for f_idx in 0..frontier.len() {
+            let cur: view SearchNode = frontier[f_idx]
+            for e_idx in 0..edges.len() {
+                let edge: view DirectedEdge = edges[e_idx]
+                if edge.src != cur.ccy {
+                    continue
+                }
+                if visited.contains(edge.dst) {
+                    continue
+                }
+                let next_rate: u64 = if cur.rate_scaled == 0 {
+                    edge.rate_scaled
+                } else {
+                    match (try compose_rates(cur.rate_scaled, edge.rate_scaled, rounding)) {
+                        .Ok(r) => r
+                        .Err(_) => continue
+                    }
+                }
+                let next_valid: u64 = std.num.min(edge.valid_until_unix, cur.valid_until_unix)
+                let next_hops: Vec<str> = cur.hops.clone()
+                next_hops.push(edge.dst.clone())
+
+                if edge.dst == to_ccy {
+                    return TriangulatedRate {
+                        from_ccy: from_ccy.clone(),
+                        to_ccy: to_ccy.clone(),
+                        rate_scaled: next_rate,
+                        hops: next_hops,
+                        valid_until_unix: next_valid,
+                    }
+                }
+
+                let _ = visited.insert(edge.dst.clone())
+                next_frontier.push(SearchNode {
+                    ccy: edge.dst.clone(),
+                    rate_scaled: next_rate,
+                    valid_until_unix: next_valid,
+                    hops: next_hops,
+                })
+            }
+        }
+        frontier = next_frontier
+    }
+
+    fail Error.NoRoute
+}
