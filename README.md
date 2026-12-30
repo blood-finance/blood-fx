@@ -1,10 +1,10 @@
 # `blood-fx`
 
+**A pure, deterministic, zero-capability (`caps: []`), zero-float fixed-point foreign-exchange arithmetic and multi-hop triangulation library written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Provides exact `10^9`-scaled fixed-point FX arithmetic, quote validation, and deterministic multi-hop triangulation; market data ingestion, holiday/settlement calendars, and execution risk controls belong to higher-level treasury or quoting layers. Do **not** route live production FX settlement without an independent audit.
 
-**`blood-fx`** is a pure, deterministic, zero-capability (`caps: []`) fixed-point **foreign-exchange arithmetic and multi-hop triangulation** library written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — all rate conversions, spread calculations, inversions, and multi-hop compositions run on exact `10^9`-scaled `u64` rates and overflow-checked 128-bit widening arithmetic.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — all rate conversions, spread calculations, inversions, and multi-hop compositions run on exact `10^9`-scaled `u64` rates and overflow-checked 128-bit widening arithmetic.
 
 ## Verification & Performance Scorecard
 
@@ -67,6 +67,8 @@ pub fn convert_aud_to_eur(amount_aud_cents: u64, now_unix: u64) -> u64 fails { b
     blood_fx.convert_minor_units(amount_aud_cents, 2u8, 2u8, cross.rate_scaled, blood_fx.RoundingMode.HalfEven)?
 }
 ```
+
+> Star `blood-fx` to keep exact 128-bit pip arithmetic and single-rounding multi-hop FX triangulation handy.
 
 ## Verification & Benchmarks
 
