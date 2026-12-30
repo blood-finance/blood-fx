@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float fixed-point foreign-exchange arithmetic and multi-hop triangulation library written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Provides exact `10^9`-scaled fixed-point FX arithmetic, quote validation, and deterministic multi-hop triangulation; market data ingestion, holiday/settlement calendars, and execution risk controls belong to higher-level treasury or quoting layers. Do **not** route live production FX settlement without an independent audit.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Provides exact `10^9`-scaled fixed-point FX arithmetic, quote validation, and deterministic multi-hop triangulation; market data ingestion, holiday/settlement calendars, and execution risk controls belong to higher-level treasury or quoting layers. Do **not** route live production FX settlement without an independent audit.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — all rate conversions, spread calculations, inversions, and multi-hop compositions run on exact `10^9`-scaled `u64` rates and overflow-checked 128-bit widening arithmetic.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
