@@ -3,6 +3,9 @@ namespace blood_fx
 /// Maximum hop depth accepted by `find_rate`.
 pub const MAX_TRIANGULATION_HOPS: u64 = 8
 
+/// Maximum partial BFS states retained per hop depth to keep dense graphs bounded.
+priv const MAX_FRONTIER_STATES: u64 = 4096
+
 /// Result of deterministic FX triangulation across `0..=max_hops` live quotes.
 @derive(Eq, Show)
 pub struct TriangulatedRate {
@@ -14,6 +17,8 @@ pub struct TriangulatedRate {
 }
 
 /// In-memory FX quote book supporting deterministic direct, inverted, and multi-hop triangulation.
+///
+/// Direct quotes are keyed by `(base_ccy, quote_ccy)` with latest-write-wins replacement semantics.
 pub struct FxBook {
     quotes: Vec<FxRate>
 }
@@ -33,8 +38,18 @@ pub fn FxBook.is_empty(book: FxBook) -> bool {
     book.quotes.is_empty()
 }
 
-/// Inserts a validated `FxRate` into the book (`valid_until_unix > 0`, `rate_scaled > 0`,
-/// valid distinct currency codes).
+priv fn upsert_book_quote(mut book: FxBook, move rate: FxRate) {
+    for i in 0..book.quotes.len() {
+        if book.quotes[i].base_ccy == rate.base_ccy && book.quotes[i].quote_ccy == rate.quote_ccy {
+            book.quotes[i] = move rate
+            return
+        }
+    }
+    book.quotes.push(move rate)
+}
+
+/// Inserts or replaces a validated `FxRate` for `(base_ccy, quote_ccy)` using latest-write-wins
+/// semantics (`valid_until_unix > 0`, `rate_scaled > 0`, valid distinct currency codes).
 pub fn FxBook.add_rate(mut book: FxBook, rate: FxRate) fails { Error } {
     validate_currency_code(rate.base_ccy)?
     validate_currency_code(rate.quote_ccy)?
@@ -47,16 +62,17 @@ pub fn FxBook.add_rate(mut book: FxBook, rate: FxRate) fails { Error } {
     if rate.valid_until_unix == 0 {
         fail Error.ExpiredQuote
     }
-    book.quotes.push(rate.clone())
+    upsert_book_quote(mut book, rate.clone())
 }
 
-/// Inserts the midpoint of a validated `TwoWayQuote` into the book.
+/// Inserts or replaces the midpoint of a validated `TwoWayQuote` for `(base_ccy, quote_ccy)`
+/// using latest-write-wins semantics.
 pub fn FxBook.add_two_way_quote(mut book: FxBook, quote: TwoWayQuote) fails { Error } {
     let mid: u64 = mid_rate(quote)?
     if quote.valid_until_unix == 0 {
         fail Error.ExpiredQuote
     }
-    book.quotes.push(FxRate {
+    upsert_book_quote(mut book, FxRate {
         base_ccy: quote.base_ccy.clone(),
         quote_ccy: quote.quote_ccy.clone(),
         rate_scaled: mid,
@@ -64,18 +80,32 @@ pub fn FxBook.add_two_way_quote(mut book: FxBook, quote: TwoWayQuote) fails { Er
     })
 }
 
+/// Removes any stored direct quote for `(base_ccy, quote_ccy)`, returning `true` if removed.
+pub fn FxBook.remove_rate(mut book: FxBook, base_ccy: str, quote_ccy: str) -> bool {
+    for i in 0..book.quotes.len() {
+        if book.quotes[i].base_ccy == base_ccy && book.quotes[i].quote_ccy == quote_ccy {
+            let last: u64 = book.quotes.len() - 1
+            book.quotes[i] = book.quotes[last].clone()
+            let _ = book.quotes.pop() catch { std.NotFound { .. } => return false }
+            return true
+        }
+    }
+    false
+}
+
 priv struct DirectedEdge {
     src: str
     dst: str
     rate_scaled: u64
+    is_inverted: bool
     valid_until_unix: u64
 }
 
 priv struct SearchNode {
     ccy: str
-    rate_scaled: u64
     valid_until_unix: u64
     hops: Vec<str>
+    edge_indices: Vec<u64>
 }
 
 priv fn str_less_than(a: str, b: str) -> bool {
@@ -90,27 +120,18 @@ priv fn str_less_than(a: str, b: str) -> bool {
     ab.len() < bb.len()
 }
 
-priv fn upsert_direct_edge(mut edges: Vec<DirectedEdge>, move candidate: DirectedEdge) {
-    for i in 0..edges.len() {
-        if edges[i].src == candidate.src && edges[i].dst == candidate.dst {
-            // Commutative tie-break: latest expiry wins, then highest scaled rate.
-            let should_replace: bool = if candidate.valid_until_unix != edges[i].valid_until_unix {
-                candidate.valid_until_unix > edges[i].valid_until_unix
-            } else {
-                candidate.rate_scaled > edges[i].rate_scaled
-            }
-            if should_replace {
-                edges[i] = move candidate
-            }
-            return
-        }
-    }
-    edges.push(move candidate)
-}
-
 priv fn has_edge(edges: [DirectedEdge], src: str, dst: str) -> bool {
     for i in 0..edges.len() {
         if edges[i].src == src && edges[i].dst == dst {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_contains(hops: [str], ccy: str) -> bool {
+    for i in 0..hops.len() {
+        if hops[i] == ccy {
             return true
         }
     }
@@ -132,22 +153,23 @@ priv fn sort_edges(mut edges: Vec<DirectedEdge>) {
     }
 }
 
-priv fn build_live_edges(book: FxBook, now_unix: u64, rounding: RoundingMode) -> Vec<DirectedEdge> {
+priv fn build_live_edges(book: FxBook, now_unix: u64) -> Vec<DirectedEdge> {
     let edges: Vec<DirectedEdge> = []
-    // Phase 1: deduplicate live direct quotes per (base_ccy, quote_ccy).
+    // Phase 1: collect live direct quotes (each directed pair is unique in FxBook).
     for i in 0..book.quotes.len() {
         let q: view FxRate = book.quotes[i]
         if now_unix >= q.valid_until_unix {
             continue
         }
-        upsert_direct_edge(mut edges, DirectedEdge {
+        edges.push(DirectedEdge {
             src: q.base_ccy.clone(),
             dst: q.quote_ccy.clone(),
             rate_scaled: q.rate_scaled,
+            is_inverted: false,
             valid_until_unix: q.valid_until_unix,
         })
     }
-    // Phase 2: derive inverted edges only when no direct quote exists for the reverse pair.
+    // Phase 2: derive exact unrounded inverted edges when no live direct quote exists for the reverse pair.
     let direct_count: u64 = edges.len()
     for i in 0..direct_count {
         let rev_src: str = edges[i].dst.clone()
@@ -155,18 +177,156 @@ priv fn build_live_edges(book: FxBook, now_unix: u64, rounding: RoundingMode) ->
         if has_edge(edges.view_of()[0..direct_count], rev_src, rev_dst) {
             continue
         }
-        let inv_res: Result<u64, Error> = try invert_rate(edges[i].rate_scaled, rounding)
-        if inv_res is .Ok(inv_rate) {
-            edges.push(DirectedEdge {
-                src: rev_src,
-                dst: rev_dst,
-                rate_scaled: inv_rate,
-                valid_until_unix: edges[i].valid_until_unix,
-            })
-        }
+        edges.push(DirectedEdge {
+            src: rev_src,
+            dst: rev_dst,
+            rate_scaled: edges[i].rate_scaled,
+            is_inverted: true,
+            valid_until_unix: edges[i].valid_until_unix,
+        })
     }
     sort_edges(mut edges)
     edges
+}
+
+priv fn big_mul_u64(mut limbs: Vec<u64>, factor: u64) {
+    let carry: u64 = 0
+    for i in 0..limbs.len() {
+        let p: Wide128 = mul_u64_wide(limbs[i], factor)
+        let lo: u64 = p.lo.wrapping_add(carry)
+        let add_carry: u64 = if lo < p.lo { 1 } else { 0 }
+        limbs[i] = lo
+        carry = p.hi + add_carry
+    }
+    if carry > 0 {
+        limbs.push(carry)
+    }
+}
+
+priv fn big_cmp(a: [u64], b: [u64]) -> i64 {
+    if a.len() != b.len() {
+        return if a.len() > b.len() { 1 } else { -1 }
+    }
+    let idx: u64 = a.len()
+    while idx > 0 {
+        idx -= 1
+        if a[idx] != b[idx] {
+            return if a[idx] > b[idx] { 1 } else { -1 }
+        }
+    }
+    0
+}
+
+priv fn big_shl1_or_bit(mut limbs: Vec<u64>, bit: u64) {
+    let carry: u64 = bit
+    for i in 0..limbs.len() {
+        let next_carry: u64 = limbs[i] >> 63
+        limbs[i] = ((limbs[i] & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | carry
+        carry = next_carry
+    }
+    if carry > 0 {
+        limbs.push(carry)
+    }
+}
+
+priv fn big_sub_assign(mut a: Vec<u64>, b: [u64]) {
+    let borrow: u64 = 0
+    for i in 0..a.len() {
+        let bv: u64 = if i < b.len() { b[i] } else { 0 }
+        let av: u64 = a[i]
+        let diff1: u64 = av.wrapping_sub(bv)
+        let b1: u64 = if av < bv { 1 } else { 0 }
+        let diff2: u64 = diff1.wrapping_sub(borrow)
+        let b2: u64 = if diff1 < borrow { 1 } else { 0 }
+        a[i] = diff2
+        borrow = b1 | b2
+    }
+    while !a.is_empty() && a[a.len() - 1] == 0 {
+        let _ = a.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+priv fn big_div_round_to_u64(num: [u64], den: [u64], rounding: RoundingMode) -> u64 fails { Error } {
+    let rem: Vec<u64> = []
+    for i in 1..num.len() {
+        rem.push(num[i])
+    }
+    if big_cmp(rem.view_of(), den) >= 0 {
+        fail Error.Overflow
+    }
+    let lo: u64 = num[0]
+    let quot: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let bit: u64 = (lo >> shift) & 1
+        big_shl1_or_bit(mut rem, bit)
+        if big_cmp(rem.view_of(), den) >= 0 {
+            big_sub_assign(mut rem, den)
+            quot |= 1u64 << shift
+        }
+    }
+    let has_rem: bool = !rem.is_empty()
+    big_shl1_or_bit(mut rem, 0)
+    let cmp_half: i64 = big_cmp(rem.view_of(), den)
+    let round_up: bool = match rounding {
+        RoundingMode.Floor => false
+        RoundingMode.Ceil => has_rem
+        RoundingMode.HalfUp => cmp_half >= 0
+        RoundingMode.HalfEven => cmp_half > 0 || (cmp_half == 0 && (quot & 1) == 1)
+    }
+    let out: u64 = if round_up {
+        quot.checked_add(1) catch { _ => fail Error.Overflow }
+    } else {
+        quot
+    }
+    if out == 0 {
+        fail Error.InvalidRate
+    }
+    out
+}
+
+priv fn eval_path_rate(
+    edges: [DirectedEdge],
+    edge_indices: [u64],
+    last_edge_idx: u64,
+    rounding: RoundingMode,
+) -> u64 fails { Error } {
+    let num: Vec<u64> = [1]
+    let den: Vec<u64> = [1]
+    let fwd_count: u64 = 0
+    let inv_count: u64 = 0
+
+    for i in 0..edge_indices.len() {
+        let e: view DirectedEdge = edges[edge_indices[i]]
+        if e.is_inverted {
+            big_mul_u64(mut den, e.rate_scaled)
+            inv_count += 1
+        } else {
+            big_mul_u64(mut num, e.rate_scaled)
+            fwd_count += 1
+        }
+    }
+    let last: view DirectedEdge = edges[last_edge_idx]
+    if last.is_inverted {
+        big_mul_u64(mut den, last.rate_scaled)
+        inv_count += 1
+    } else {
+        big_mul_u64(mut num, last.rate_scaled)
+        fwd_count += 1
+    }
+
+    let num_scales: u64 = 1 + inv_count
+    if num_scales > fwd_count {
+        for _ in 0..(num_scales - fwd_count) {
+            big_mul_u64(mut num, RATE_SCALE)
+        }
+    } else if fwd_count > num_scales {
+        for _ in 0..(fwd_count - num_scales) {
+            big_mul_u64(mut den, RATE_SCALE)
+        }
+    }
+
+    big_div_round_to_u64(num.view_of(), den.view_of(), rounding)?
 }
 
 /// Finds a deterministic FX rate from `from_ccy` to `to_ccy` using up to `max_hops` live quotes
@@ -174,11 +334,14 @@ priv fn build_live_edges(book: FxBook, now_unix: u64, rounding: RoundingMode) ->
 ///
 /// Guarantees:
 /// - **Identity**: `from_ccy == to_ccy` returns `RATE_SCALE` with 0 hops (`[from_ccy]`).
+/// - **Exact single-rounding composition**: composes forward and inverted hops as an exact
+///   multi-limb rational product and applies `rounding` once at the end of the path.
 /// - **Minimum hops**: prefers direct/inverted 1-hop quotes over 2-hop, 2-hop over 3-hop, etc.
 /// - **Direct over inverted**: when both `A/B` and `B/A` are live, uses direct `A/B` directly.
-/// - **Deterministic lexicographic ordering**: independent of insertion order, breaks equal-hop
-///   ties by choosing the lexicographically smallest currency hop sequence.
-/// - **Cycle protection**: no currency is visited more than once.
+/// - **Deterministic lexicographic ordering**: independent of insertion order across distinct pairs,
+///   breaks equal-hop ties by choosing the lexicographically smallest currency hop sequence.
+/// - **Per-path cycle protection**: no currency is visited more than once on a path, without
+///   suppressing valid alternative prefixes through shared intermediate currencies.
 /// - **Stale-quote exclusion**: ignores any quote with `now_unix >= valid_until_unix`.
 pub fn find_rate(
     book: FxBook,
@@ -203,16 +366,13 @@ pub fn find_rate(
         }
     }
 
-    let edges: Vec<DirectedEdge> = build_live_edges(book, now_unix, rounding)
-    let visited: Set<str> = Set.new()
-    let _ = visited.insert(from_ccy.clone())
-
+    let edges: Vec<DirectedEdge> = build_live_edges(book, now_unix)
     let frontier: Vec<SearchNode> = [
         SearchNode {
             ccy: from_ccy.clone(),
-            rate_scaled: 0,
             valid_until_unix: std.u64.MAX,
             hops: [from_ccy.clone()],
+            edge_indices: [],
         },
     ]
 
@@ -225,38 +385,42 @@ pub fn find_rate(
                 if edge.src != cur.ccy {
                     continue
                 }
-                if visited.contains(edge.dst) {
+                if path_contains(cur.hops.view_of(), edge.dst) {
                     continue
-                }
-                let next_rate: u64 = if cur.rate_scaled == 0 {
-                    edge.rate_scaled
-                } else {
-                    match (try compose_rates(cur.rate_scaled, edge.rate_scaled, rounding)) {
-                        .Ok(r) => r
-                        .Err(_) => continue
-                    }
                 }
                 let next_valid: u64 = std.num.min(edge.valid_until_unix, cur.valid_until_unix)
                 let next_hops: Vec<str> = cur.hops.clone()
                 next_hops.push(edge.dst.clone())
 
                 if edge.dst == to_ccy {
-                    return TriangulatedRate {
-                        from_ccy: from_ccy.clone(),
-                        to_ccy: to_ccy.clone(),
-                        rate_scaled: next_rate,
-                        hops: next_hops,
-                        valid_until_unix: next_valid,
+                    let rate_res: Result<u64, Error> = try eval_path_rate(
+                        edges.view_of(),
+                        cur.edge_indices.view_of(),
+                        e_idx,
+                        rounding,
+                    )
+                    if rate_res is .Ok(rate_scaled) {
+                        return TriangulatedRate {
+                            from_ccy: from_ccy.clone(),
+                            to_ccy: to_ccy.clone(),
+                            rate_scaled,
+                            hops: next_hops,
+                            valid_until_unix: next_valid,
+                        }
                     }
+                    continue
                 }
 
-                let _ = visited.insert(edge.dst.clone())
-                next_frontier.push(SearchNode {
-                    ccy: edge.dst.clone(),
-                    rate_scaled: next_rate,
-                    valid_until_unix: next_valid,
-                    hops: next_hops,
-                })
+                if next_frontier.len() < MAX_FRONTIER_STATES {
+                    let next_edges: Vec<u64> = cur.edge_indices.clone()
+                    next_edges.push(e_idx)
+                    next_frontier.push(SearchNode {
+                        ccy: edge.dst.clone(),
+                        valid_until_unix: next_valid,
+                        hops: next_hops,
+                        edge_indices: next_edges,
+                    })
+                }
             }
         }
         frontier = next_frontier

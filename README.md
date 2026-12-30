@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production host `needs {}` · zero floating-point operations |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (2,417 cases, 45 corpus, **629 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **94.69%** (107/113 viable killed, 6 survived, **0 unviable**, 0 timeouts; 100% in `rate.blood`) |
-| **Native `-O3` Speed** | `bench_convert_100_fx`: **9.46 µs/iter** (~94.6 ns/conversion across 0/2/3-decimal pairs & 4 rounding modes) · `bench_triangulate_aud_eur`: **1.30 µs/iter** (2-hop `AUD -> USD -> EUR` on 6-quote book) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (2,039 cases, 34 corpus, **765 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **94.56%** (139/147 viable killed, 8 survived, **0 unviable**, 0 timeouts; 100% in `rate.blood`) |
+| **Native `-O3` Speed** | `bench_convert_100_fx`: **9.15 µs/iter** (~91.5 ns/conversion across 0/2/3-decimal pairs & 4 rounding modes) · `bench_triangulate_aud_eur`: **0.69 µs/iter** (2-hop `AUD -> USD -> EUR` on 6-quote book) |
 
 ## Features (`v0.1.0`)
 
@@ -25,9 +25,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
   - `convert_minor_units(amount_minor, base_decimals, quote_decimals, rate_scaled, rounding)` converts across any `0..=4` minor-unit currency pair in a single exact 128-bit multiply-and-divide (`10^(9 + base_decimals - quote_decimals)`), verified against Python `decimal.Decimal` reference vectors.
   - Quote helpers: `validate_fx_rate`, `validate_two_way_quote` (rejecting invalid currency codes, `base == quote`, `bid == 0`, `bid > ask`, and `now_unix >= valid_until_unix`), overflow-free `mid_rate`, exact `spread_bps` (`round_half_even((ask - bid) * 10_000 / mid)`), `invert_rate`, and `compose_rates`.
 - **Deterministic Multi-Hop Triangulation (`triangulate.blood`):**
-  - `FxBook` (`new`, `len`, `is_empty`, `add_rate`, `add_two_way_quote`) storing validated market quotes.
+  - `FxBook` (`new`, `len`, `is_empty`, `add_rate`, `add_two_way_quote`, `remove_rate`) storing validated market quotes keyed by directed `(base_ccy, quote_ccy)` pair with **latest-write-wins replacement** semantics (newer quotes supersede older quotes regardless of rate direction or expiry).
   - `find_rate(book, from_ccy, to_ccy, now_unix, max_hops, rounding) -> TriangulatedRate` supports identity (`0` hops), direct 1-hop, inverted 1-hop, and 2-hop / 3-hop+ cross-currency triangulation (up to `MAX_TRIANGULATION_HOPS = 8`).
-  - Guarantees strict stale-quote exclusion (`now_unix >= valid_until_unix`), direct-over-inverted preference, cycle protection, commutative deduplication (latest expiry, then highest rate), and insertion-order-independent lexicographic hop tie-breaking.
+  - Composes forward and inverted hops as an exact multi-limb unsigned rational product and applies `rounding` **once** at the end of the path (avoiding premature inverse rounding and intermediate double-rounding, so cancelling factors like `0.6 / 0.6` yield exact `1.000000000`).
+  - Guarantees strict stale-quote exclusion (`now_unix >= valid_until_unix`), direct-over-inverted preference, per-path cycle protection with bounded BFS frontier (so an overflowing or underflowing prefix never suppresses valid alternative prefixes through a shared intermediate currency), and insertion-order-independent lexicographic hop tie-breaking across distinct directed pairs.
 
 ## Install
 
@@ -84,8 +85,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_fx.bench_convert_100_fx` | **9,456.6 ns/iter** | 9,617.7 ns/iter | 1.7 MiB | 100 exact 128-bit conversions (`USD->JPY`, `JPY->USD`, `USD->KWD`, `AUD->EUR`) across all 4 rounding modes |
-| `blood_fx.bench_triangulate_aud_eur` | **1,303.6 ns/iter** | 1,350.0 ns/iter | 1.8 MiB | Deterministic 2-hop `AUD -> USD -> EUR` triangulation with stale-quote exclusion, inversion & lexicographic ordering on 6-quote book |
+| `blood_fx.bench_convert_100_fx` | **9,149.2 ns/iter** | 9,192.0 ns/iter | 1.7 MiB | 100 exact 128-bit conversions (`USD->JPY`, `JPY->USD`, `USD->KWD`, `AUD->EUR`) across all 4 rounding modes |
+| `blood_fx.bench_triangulate_aud_eur` | **692.9 ns/iter** | 708.7 ns/iter | 1.8 MiB | Deterministic 2-hop `AUD -> USD -> EUR` exact-rational triangulation with stale-quote exclusion, unrounded inversion & lexicographic ordering on 6-quote book |
 
 ## Contributing & Security
 

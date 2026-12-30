@@ -385,7 +385,7 @@ test "invert_rate and compose_rates match Python Decimal reference and reject ed
 // 5. Deterministic Multi-Hop FX Triangulation Tests
 // =============================================================================
 
-test "triangulation: identity, direct, inverted, direct-over-inverted, and fresher-expiry preference" {
+test "triangulation: identity, direct, inverted, direct-over-inverted, and latest-write-wins replacement" {
     let book: FxBook = FxBook.new()
     assert book.is_empty()
     assert book.len() == 0
@@ -411,18 +411,14 @@ test "triangulation: identity, direct, inverted, direct-over-inverted, and fresh
     assert (try book.add_two_way_quote(TwoWayQuote { base_ccy: "USD", quote_ccy: "EUR", bid_scaled: RATE_SCALE, ask_scaled: RATE_SCALE, valid_until_unix: 0 })) == .Err(Error.ExpiredQuote)
     assert (try book.add_two_way_quote(TwoWayQuote { base_ccy: "USD", quote_ccy: "EUR", bid_scaled: 200, ask_scaled: 100, valid_until_unix: 500 })) == .Err(Error.InvalidQuote)
 
-    // Add USD -> JPY: older higher rate (155.0 @ 300), fresher lower rate (149.5 @ 600),
-    // same-expiry higher rate (150.0 @ 600), and older quote afterwards (152.0 @ 400).
-    // Freshest expiry must win even with a lower rate; same-expiry tie picks higher rate!
+    // Latest-write-wins replacement per directed (base_ccy, quote_ccy) pair
     book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("155.0")?, valid_until_unix: 300 })?
     book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("149.5")?, valid_until_unix: 600 })?
     book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("150.0")?, valid_until_unix: 600 })?
-    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("152.0")?, valid_until_unix: 400 })?
-    book.add_rate(FxRate { base_ccy: "USD", quote_ccy: "JPY", rate_scaled: parse_scaled_rate("149.0")?, valid_until_unix: 600 })?
     assert !book.is_empty()
-    assert book.len() == 5
+    assert book.len() == 1
 
-    // Direct 1-hop picks freshest expiry + highest rate tie-break (150.0 @ 600), also at exact MAX_TRIANGULATION_HOPS
+    // Direct 1-hop returns the latest quote (150.0 @ 600), also at exact MAX_TRIANGULATION_HOPS
     let direct: TriangulatedRate = find_rate(book, "USD", "JPY", 100, MAX_TRIANGULATION_HOPS, RoundingMode.HalfEven)?
     assert direct.rate_scaled == 150_000_000_000
     assert direct.hops == ["USD", "JPY"]
@@ -442,6 +438,7 @@ test "triangulation: identity, direct, inverted, direct-over-inverted, and fresh
         ask_scaled: parse_scaled_rate("0.006620000")?,
         valid_until_unix: 550,
     })?
+    assert book.len() == 2
     let direct_jpy: TriangulatedRate = find_rate(book, "JPY", "USD", 100, 3, RoundingMode.HalfEven)?
     assert direct_jpy.rate_scaled == 6_610_000
     assert direct_jpy.valid_until_unix == 550
@@ -449,6 +446,18 @@ test "triangulation: identity, direct, inverted, direct-over-inverted, and fresh
     let still_direct_usd: TriangulatedRate = find_rate(book, "USD", "JPY", 100, 3, RoundingMode.HalfEven)?
     assert still_direct_usd.rate_scaled == 150_000_000_000
     assert still_direct_usd.valid_until_unix == 600
+
+    // Removing a missing pair returns false; removing direct JPY -> USD restores inverted fallback
+    assert !book.remove_rate("EUR", "USD")
+    assert !book.remove_rate("USD", "EUR")
+    assert book.remove_rate("JPY", "USD")
+    assert book.len() == 1
+    let restored_inv: TriangulatedRate = find_rate(book, "JPY", "USD", 100, 3, RoundingMode.HalfEven)?
+    assert restored_inv.rate_scaled == 6_666_667
+    assert restored_inv.valid_until_unix == 600
+    // Removing USD -> JPY empties the book cleanly
+    assert book.remove_rate("USD", "JPY")
+    assert book.is_empty()
 }
 
 test "triangulation: 2-hop, 3-hop, inverted-leg 2-hop, and Python Decimal parity" {
@@ -467,13 +476,15 @@ test "triangulation: 2-hop, 3-hop, inverted-leg 2-hop, and Python Decimal parity
     // Insufficient hop limit fails cleanly
     assert (try find_rate(book, "AUD", "EUR", 500, 1, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
 
-    // 3-hop AUD -> USD -> GBP -> CHF
+    // 3-hop AUD -> USD -> GBP -> CHF (exact 0.580084990718629248 single-rounded at end)
     assert (try find_rate(book, "AUD", "CHF", 500, 2, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
     let r3_even: TriangulatedRate = find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.HalfEven)?
     assert r3_even.hops == ["AUD", "USD", "GBP", "CHF"]
-    assert r3_even.rate_scaled == 580_084_990
+    assert r3_even.rate_scaled == 580_084_991
     assert r3_even.valid_until_unix == 700
-    assert find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.Ceil)?.rate_scaled == 580_084_992
+    assert find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.Floor)?.rate_scaled == 580_084_990
+    assert find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.Ceil)?.rate_scaled == 580_084_991
+    assert find_rate(book, "AUD", "CHF", 500, 3, RoundingMode.HalfUp)?.rate_scaled == 580_084_991
 
     // 2-hop with inverted second leg: AUD/USD + EUR/USD -> AUD -> USD -> EUR
     let inv_book: FxBook = FxBook.new()
@@ -555,6 +566,158 @@ test "triangulation: deterministic lexicographic tie-breaking, cycles, stale exc
     assert find_rate(dir_sup, "EEE", "DDD", 100, 1, RoundingMode.HalfEven)?.rate_scaled == 250_000_000
 }
 
+test "triangulation regression: exact rational cancellation without premature inverse rounding" {
+    // Regression #1: AAA/BBB = 0.6 and CCC/BBB = 0.6 must compose to exact 1.0 (1_000_000_000)
+    // across all rounding modes without premature inversion rounding.
+    let eq_book: FxBook = FxBook.new()
+    eq_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: 600_000_000, valid_until_unix: 1000 })?
+    eq_book.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "BBB", rate_scaled: 600_000_000, valid_until_unix: 1000 })?
+
+    let r_fl: TriangulatedRate = find_rate(eq_book, "AAA", "CCC", 100, 2, RoundingMode.Floor)?
+    let r_ce: TriangulatedRate = find_rate(eq_book, "AAA", "CCC", 100, 2, RoundingMode.Ceil)?
+    let r_hu: TriangulatedRate = find_rate(eq_book, "AAA", "CCC", 100, 2, RoundingMode.HalfUp)?
+    let r_he: TriangulatedRate = find_rate(eq_book, "AAA", "CCC", 100, 2, RoundingMode.HalfEven)?
+    assert r_fl.hops == ["AAA", "BBB", "CCC"]
+    assert r_fl.rate_scaled == RATE_SCALE
+    assert r_ce.rate_scaled == RATE_SCALE
+    assert r_hu.rate_scaled == RATE_SCALE
+    assert r_he.rate_scaled == RATE_SCALE
+
+    // Multi-limb exact cancellation: 4 forward hops of u64::MAX followed by 4 inverted hops of u64::MAX
+    // exercises multi-limb big-uint multiplication, comparison, shift, and subtraction borrow!
+    let big_book: FxBook = FxBook.new()
+    big_book.add_rate(FxRate { base_ccy: "CCA", quote_ccy: "CCB", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCB", quote_ccy: "CCC", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "CCD", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCD", quote_ccy: "CCE", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCF", quote_ccy: "CCE", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCG", quote_ccy: "CCF", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCH", quote_ccy: "CCG", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    big_book.add_rate(FxRate { base_ccy: "CCI", quote_ccy: "CCH", rate_scaled: std.u64.MAX, valid_until_unix: 1000 })?
+    let r_big: TriangulatedRate = find_rate(big_book, "CCA", "CCI", 100, 8, RoundingMode.Floor)?
+    assert r_big.rate_scaled == RATE_SCALE
+    assert r_big.hops.len() == 9
+
+    // Exact multi-hop HalfEven & HalfUp ties (odd & even quotients) + rounding-carry overflow
+    let tie_book: FxBook = FxBook.new()
+    // 1.5 pips: AAA->BBB = 3, BBB->CCC = 500_000_000 (0.5) => exact 1.5
+    tie_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: 3, valid_until_unix: 1000 })?
+    tie_book.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "CCC", rate_scaled: 500_000_000, valid_until_unix: 1000 })?
+    assert find_rate(tie_book, "AAA", "CCC", 100, 2, RoundingMode.Floor)?.rate_scaled == 1
+    assert find_rate(tie_book, "AAA", "CCC", 100, 2, RoundingMode.Ceil)?.rate_scaled == 2
+    assert find_rate(tie_book, "AAA", "CCC", 100, 2, RoundingMode.HalfUp)?.rate_scaled == 2
+    assert find_rate(tie_book, "AAA", "CCC", 100, 2, RoundingMode.HalfEven)?.rate_scaled == 2
+    // 2.5 pips: AAA->DDD = 5, DDD->EEE = 500_000_000 (0.5) => exact 2.5 (even quotient 2)
+    tie_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "DDD", rate_scaled: 5, valid_until_unix: 1000 })?
+    tie_book.add_rate(FxRate { base_ccy: "DDD", quote_ccy: "EEE", rate_scaled: 500_000_000, valid_until_unix: 1000 })?
+    assert find_rate(tie_book, "AAA", "EEE", 100, 2, RoundingMode.Floor)?.rate_scaled == 2
+    assert find_rate(tie_book, "AAA", "EEE", 100, 2, RoundingMode.Ceil)?.rate_scaled == 3
+    assert find_rate(tie_book, "AAA", "EEE", 100, 2, RoundingMode.HalfUp)?.rate_scaled == 3
+    assert find_rate(tie_book, "AAA", "EEE", 100, 2, RoundingMode.HalfEven)?.rate_scaled == 2
+
+    // Multi-hop inverted-only path (2 inverted legs: 2.0^-1 * 4.0^-1 = 0.125)
+    let inv2: FxBook = FxBook.new()
+    inv2.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "AAA", rate_scaled: 2 * RATE_SCALE, valid_until_unix: 1000 })?
+    inv2.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "BBB", rate_scaled: 4 * RATE_SCALE, valid_until_unix: 1000 })?
+    assert find_rate(inv2, "AAA", "CCC", 100, 2, RoundingMode.HalfEven)?.rate_scaled == 125_000_000
+
+    // Rounding carry past u64::MAX must fail cleanly (not wrap to 0):
+    // With M = u64::MAX, (M - 1)^2 = M * (M - 2) + 1 => exact quotient M with remainder 1.
+    // Floor and HalfEven return M (u64::MAX); Ceil rounds up past u64::MAX and is skipped (-> NoRoute).
+    let max_ov: FxBook = FxBook.new()
+    max_ov.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: std.u64.MAX - 1, valid_until_unix: 1000 })?
+    max_ov.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "CCC", rate_scaled: std.u64.MAX - 1, valid_until_unix: 1000 })?
+    max_ov.add_rate(FxRate { base_ccy: "DDD", quote_ccy: "CCC", rate_scaled: std.u64.MAX - 2, valid_until_unix: 1000 })?
+    assert find_rate(max_ov, "AAA", "DDD", 100, 3, RoundingMode.Floor)?.rate_scaled == std.u64.MAX
+    assert find_rate(max_ov, "AAA", "DDD", 100, 3, RoundingMode.HalfEven)?.rate_scaled == std.u64.MAX
+    assert (try find_rate(max_ov, "AAA", "DDD", 100, 3, RoundingMode.Ceil)) == .Err(Error.NoRoute)
+
+    // Exact N_hi == D overflow boundary ((2^63 + 1) * 2 / 1 == 2^64 + 2) must fail with Overflow, never wrap!
+    let exact_ov: FxBook = FxBook.new()
+    exact_ov.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: 0x8000_0000_0000_0001u64, valid_until_unix: 1000 })?
+    exact_ov.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "CCC", rate_scaled: 2, valid_until_unix: 1000 })?
+    exact_ov.add_rate(FxRate { base_ccy: "DDD", quote_ccy: "CCC", rate_scaled: 1, valid_until_unix: 1000 })?
+    assert (try find_rate(exact_ov, "AAA", "DDD", 100, 3, RoundingMode.Floor)) == .Err(Error.NoRoute)
+}
+
+test "triangulation regression: per-path visited does not block valid alternative prefix through shared node" {
+    // Regression #2: first lexicographic path AAA -> BBB -> DDD -> ZZZ underflows (1 * 1.0 * 0.5 = 0.5 pips -> 0
+    // under Floor / HalfEven), while second path AAA -> CCC -> DDD -> ZZZ yields valid 0.5 (500_000_000).
+    // Global visited would block CCC -> DDD and fail with NoRoute!
+    let book: FxBook = FxBook.new()
+    book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: 1, valid_until_unix: 1000 })?
+    book.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "DDD", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "CCC", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    book.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "DDD", rate_scaled: RATE_SCALE, valid_until_unix: 1000 })?
+    book.add_rate(FxRate { base_ccy: "DDD", quote_ccy: "ZZZ", rate_scaled: 500_000_000, valid_until_unix: 1000 })?
+
+    let r_fl: TriangulatedRate = find_rate(book, "AAA", "ZZZ", 100, 3, RoundingMode.Floor)?
+    assert r_fl.hops == ["AAA", "CCC", "DDD", "ZZZ"]
+    assert r_fl.rate_scaled == 500_000_000
+
+    let r_he: TriangulatedRate = find_rate(book, "AAA", "ZZZ", 100, 3, RoundingMode.HalfEven)?
+    assert r_he.hops == ["AAA", "CCC", "DDD", "ZZZ"]
+    assert r_he.rate_scaled == 500_000_000
+
+    // Under Ceil / HalfUp, 0.5 pips rounds up to 1 pip so the lexicographically first path succeeds!
+    let r_ce: TriangulatedRate = find_rate(book, "AAA", "ZZZ", 100, 3, RoundingMode.Ceil)?
+    assert r_ce.hops == ["AAA", "BBB", "DDD", "ZZZ"]
+    assert r_ce.rate_scaled == 1
+    let r_hu: TriangulatedRate = find_rate(book, "AAA", "ZZZ", 100, 3, RoundingMode.HalfUp)?
+    assert r_hu.hops == ["AAA", "BBB", "DDD", "ZZZ"]
+    assert r_hu.rate_scaled == 1
+
+    // Per-path cycle protection must still reject cyclic amplification even when simple path underflows!
+    let cyc_amp: FxBook = FxBook.new()
+    cyc_amp.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: 1, valid_until_unix: 1000 })?
+    cyc_amp.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "AAA", rate_scaled: 10_000_000_000_000_000_000, valid_until_unix: 1000 })?
+    cyc_amp.add_rate(FxRate { base_ccy: "BBB", quote_ccy: "ZZZ", rate_scaled: 500_000_000, valid_until_unix: 1000 })?
+    assert (try find_rate(cyc_amp, "AAA", "ZZZ", 100, 4, RoundingMode.Floor)) == .Err(Error.NoRoute)
+}
+
+test "triangulation regression: latest quote supersedes higher rate with same or shorter expiry" {
+    // Regression #3: FxBook must never ratchet upward to stale high rates when a fresher lower quote
+    // arrives with the same or shorter expiry.
+    let book: FxBook = FxBook.new()
+    book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.650")?, valid_until_unix: 160 })?
+    assert find_rate(book, "AUD", "USD", 120, 1, RoundingMode.HalfEven)?.rate_scaled == 650_000_000
+
+    // Supersede with lower rate and SAME expiry (160)
+    book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.600")?, valid_until_unix: 160 })?
+    assert book.len() == 1
+    let r600: TriangulatedRate = find_rate(book, "AUD", "USD", 120, 1, RoundingMode.HalfEven)?
+    assert r600.rate_scaled == 600_000_000
+    assert r600.valid_until_unix == 160
+
+    // Supersede with even lower rate and SHORTER expiry (130)
+    book.add_rate(FxRate { base_ccy: "AUD", quote_ccy: "USD", rate_scaled: parse_scaled_rate("0.590")?, valid_until_unix: 130 })?
+    assert book.len() == 1
+    let r590: TriangulatedRate = find_rate(book, "AUD", "USD", 120, 1, RoundingMode.HalfEven)?
+    assert r590.rate_scaled == 590_000_000
+    assert r590.valid_until_unix == 130
+
+    // Inverted USD -> AUD reflects 0.590 (1 / 0.590 = 1.694915254237...)
+    let inv590_he: TriangulatedRate = find_rate(book, "USD", "AUD", 120, 1, RoundingMode.HalfEven)?
+    assert inv590_he.rate_scaled == 1_694_915_254
+    assert inv590_he.valid_until_unix == 130
+    assert find_rate(book, "USD", "AUD", 120, 1, RoundingMode.Ceil)?.rate_scaled == 1_694_915_255
+
+    // At t = 130, the superseded quote has expired (the old 0.650 @ 160 must NOT resurrect!)
+    assert (try find_rate(book, "AUD", "USD", 130, 1, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+    assert (try find_rate(book, "USD", "AUD", 130, 1, RoundingMode.HalfEven)) == .Err(Error.NoRoute)
+
+    // add_two_way_quote also supersedes an existing quote in place
+    book.add_two_way_quote(TwoWayQuote {
+        base_ccy: "AUD",
+        quote_ccy: "USD",
+        bid_scaled: parse_scaled_rate("0.580")?,
+        ask_scaled: parse_scaled_rate("0.582")?,
+        valid_until_unix: 150,
+    })?
+    assert book.len() == 1
+    assert find_rate(book, "AUD", "USD", 140, 1, RoundingMode.HalfEven)?.rate_scaled == 581_000_000
+}
+
 // =============================================================================
 // 6. Seeded Fuzz Test (128-bit Math, Parsing, Conversions & Triangulation)
 // =============================================================================
@@ -608,7 +771,7 @@ test "seeded fuzz: 128-bit division, rounding monotonicity, rate roundtrip, and 
         let _ = try validate_currency_code(s)
     }
 
-    // 4. Random 5-currency graph: insertion-order independence & cycle-free invariant
+    // 4. Random 5-currency graph with distinct directed pairs: insertion-order independence & cycle-free invariant
     let ccys: [str; 5] = ["AUD", "EUR", "GBP", "JPY", "USD"]
     let raw_quotes: Vec<FxRate> = []
     let num_quotes: u64 = 2 + t.pick(8)
@@ -617,11 +780,23 @@ test "seeded fuzz: 128-bit division, rounding monotonicity, rate roundtrip, and 
         let i: u64 = t.pick(5)
         let j_off: u64 = 1 + t.pick(4)
         let j: u64 = (i + j_off) % 5
+        let base_s: str = ccys[i].clone()
+        let quote_s: str = ccys[j].clone()
+        let dup: bool = false
+        for k in 0..raw_quotes.len() {
+            if raw_quotes[k].base_ccy == base_s && raw_quotes[k].quote_ccy == quote_s {
+                dup = true
+                break
+            }
+        }
+        if dup {
+            continue
+        }
         let rate: u64 = 100_000_000 + t.pick(2_000_000_000)
         let exp: u64 = 400 + t.pick(400)
         raw_quotes.push(FxRate {
-            base_ccy: ccys[i].clone(),
-            quote_ccy: ccys[j].clone(),
+            base_ccy: base_s,
+            quote_ccy: quote_s,
             rate_scaled: rate,
             valid_until_unix: exp,
         })
@@ -658,4 +833,13 @@ test "seeded fuzz: 128-bit division, rounding monotonicity, rate roundtrip, and 
             }
         }
     }
+
+    // 5. Exact rational inverse cancellation invariant: equal A/B and C/B always yields exact RATE_SCALE
+    let cancel_rate: u64 = 1 + t.pick(10_000_000_000)
+    let cancel_book: FxBook = FxBook.new()
+    cancel_book.add_rate(FxRate { base_ccy: "AAA", quote_ccy: "BBB", rate_scaled: cancel_rate, valid_until_unix: 1000 })?
+    cancel_book.add_rate(FxRate { base_ccy: "CCC", quote_ccy: "BBB", rate_scaled: cancel_rate, valid_until_unix: 1000 })?
+    assert find_rate(cancel_book, "AAA", "CCC", 100, 2, RoundingMode.Floor)?.rate_scaled == RATE_SCALE
+    assert find_rate(cancel_book, "AAA", "CCC", 100, 2, RoundingMode.Ceil)?.rate_scaled == RATE_SCALE
+    assert find_rate(cancel_book, "AAA", "CCC", 100, 2, RoundingMode.HalfEven)?.rate_scaled == RATE_SCALE
 }
